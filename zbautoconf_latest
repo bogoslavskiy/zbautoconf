@@ -7,7 +7,7 @@
 # 
 # ============================================
 
-VER="v0.1.10.42"
+VER="v0.1.10.50-wd"
 
 if [ -t 1 ]; then
     IS_TTY=1
@@ -24,29 +24,44 @@ exec > >(tee -a "$LOG_FILE") 2>&1
 BACKUP_DIR="/root/zeroblock_autosetup/sysbackup"
 TEMP_DNS="9.9.9.11"
 annoying_services="podkop podkop-plus forkop zapret zapret2 youtubeUnblock ruantiblock"
-awg10_community_lists="anime block discord googleplay torrent youtube"
-opera_community_lists="video art geoblock games music shop porn socials news repo"
+
+# Конфиг zeroblock вынесен из скрипта в отдельный файл репозитория
+ZB_CONFIG_URL="https://raw.githubusercontent.com/bogoslavskiy/zbautoconf/refs/heads/main/zeroblock.config"
+ZB_CONFIG_LOCAL="/tmp/zeroblock.config"
 
 # проверяем версию OpenWRT
 if [ -f /usr/bin/apk ]; then
 	opkg="apk --allow-untrusted"
-	list_installed="--list-installed -q"
 	install="add"
 	MOD="apk"
 else
 	opkg="opkg"
-	list_installed="list-installed"
 	install="install"
 	MOD="ipk"
 fi
 
 clear
 
-
 # --- ЦВЕТА ---
 if [ "$IS_TTY" = 1 ]; then
-	CLR_OFF="\033[0m"; RED_BRIGHT="\033[1;31m"; GREEN="\033[0;32m"; YELLOW="\033[0;33m"; BLUE="\033[0;34m"; CYAN="\033[0;36m"; BLACK="\033[30m"
+	CLR_OFF="\033[0m"; RED_BRIGHT="\033[1;31m"; GREEN="\033[0;32m"; YELLOW="\033[0;33m"; CYAN="\033[0;36m"
 fi
+
+# Единая проверка: установлен ли пакет zeroblock (работает и для opkg, и для apk)
+# Форматы:
+#   opkg list-installed:  "zeroblock - 1.0.0"
+#   apk  list-installed:  "zeroblock-1.0.0" / "zeroblock"
+zb_installed() {
+	if [ "$MOD" = "apk" ]; then
+		# apk list -I фильтрует только установленные пакеты.
+		# Формат строки: "zeroblock-<version> <arch> {<origin>} (license) ~<size>"
+		# или "zeroblock-<version> ..." в зависимости от версии apk-tools.
+		# Точное совпадение по имени до первого дефиса/пробела.
+		apk list -I zeroblock 2>/dev/null | grep -qE '^zeroblock(-[0-9]|[[:space:]]|$)'
+	else
+		opkg list-installed 2>/dev/null | grep -q '^zeroblock[[:space:]]'
+	fi
+}
 
 del_awg10() {
 	IFACE="awg10"
@@ -65,8 +80,6 @@ del_awg10() {
 		# 3. Применяем изменения
 		uci commit network >/dev/null 2>&1
 		uci commit firewall >/dev/null 2>&1
-		# /etc/init.d/network restart >/dev/null 2>&1
-		# /etc/init.d/firewall restart >/dev/null 2>&1
 
 		# 4. Чистим временные файлы
 		rm -f "/tmp/run/wgserver/${IFACE}.key" 2>/dev/null
@@ -75,6 +88,7 @@ del_awg10() {
 		echo "✓ Интерфейс ${IFACE} успешно удалён."
 	fi
 }
+
 
 # Рабочий WARP (awg10) не пересоздаём: новая регистрация может попасть на заблокированные адреса
 AWG_KEEP="$LOG_DIR/awg10_keep.uci"
@@ -126,14 +140,12 @@ restore_awg10() {
 
 
 opkg_update(){
-	# opkg update в цикле 4 раза
 	UPDATE_LOG="/tmp/opkg_update.log"
 	echo -e "→ ${opkg} update (до 4 попыток)..."
 	for i in 1 2 3 4; do
 		echo "  Попытка $i/4...  "
 		$opkg update > "$UPDATE_LOG" 2>&1
-		
-		# 3) Анализ лога на ошибки
+
 		if grep -qiE "failed|error|unable|not found|returned [1-9]|bad address|refused|timeout" "$UPDATE_LOG"; then
 			echo -e "  ${RED_BRIGHT}✗ Ошибки в попытке $i${CLR_OFF}"
 			[ $i -eq 4 ] && { echo -e "${RED_BRIGHT}✗ Не удалось обновить репозитории${CLR_OFF}"; return 1; }
@@ -143,13 +155,6 @@ opkg_update(){
 			break
 		fi
 	done
-
-}
-
-install_rrws() {
-    # Устанавливаем RRWS
-    sh <(wget -qO- https://raw.githubusercontent.com/kkkkCampbell/master/refs/heads/dedikar/rrws_installer.sh) noclear
-    echo ""
 }
 
 install_warp_watchdog() {
@@ -170,38 +175,134 @@ install_warp_watchdog() {
 }
 
 install_malwdns() {
-    # Устанавливаем MALWDNS_PARSER
 	sh <(wget -qO- https://raw.githubusercontent.com/bogoslavskiy/zbautoconf/refs/heads/main/malw_parser.sh) noclear
-    echo ""
+	echo ""
 }
 
 install_prereq(){
-$opkg $install wget-ssl
+	$opkg $install wget-ssl luci-app-rrws luci-app-zapret2 opera-proxy > /dev/null 2>&1
+}
+
+install_zb_newest() {
+	ZB_ARCH_LINK="https://raw.githubusercontent.com/kkkkCampbell/master/refs/heads/zbautoconf/ZeroBlock_latest_$MOD.tar.gz"
+
+	WORK_DIR="/tmp/zb_arch_work"
+	rm -rf "$WORK_DIR"
+	mkdir -p "$WORK_DIR"
+	cd "$WORK_DIR" || return 1
+
+	printf "Скачивание свежего ZeroBlock\n"
+	sleep 5
+
+	wget_attempt=1
+	max_attempts=4
+	while [ $wget_attempt -le $max_attempts ]; do
+		echo "Попытка скачивания $wget_attempt из $max_attempts..."
+
+		if wget -O "archive.tar.gz" "$ZB_ARCH_LINK" --timeout=5; then
+			echo -e "${GREEN}Скачивание успешно${CLR_OFF}"; echo ""
+			break
+		else
+			echo -e "${RED_BRIGHT}Ошибка скачивания${CLR_OFF}"
+			wget_attempt=$((wget_attempt + 1))
+
+			if [ $wget_attempt -gt $max_attempts ]; then
+				echo -e "${YELLOW}Не удалось скачать после $max_attempts попыток${CLR_OFF}"
+				return 1
+			fi
+
+			sleep 2
+		fi
+	done
+
+	echo -e "Распаковка..."
+	tar -xzf "archive.tar.gz" -C "$WORK_DIR" || {
+		echo -e "${RED_BRIGHT}Ошибка распаковки${CLR_OFF}"
+		return 1
+	}
+
+	rm -f "archive.tar.gz"
+
+	LARGEST_FILE=""
+	LARGEST_SIZE=0
+
+	for file in $(find "$WORK_DIR" -name "*.${MOD}" -type f 2>/dev/null); do
+		size=$(ls -la "$file" | awk '{print $5}')
+		if [ "$size" -gt "$LARGEST_SIZE" ]; then
+			LARGEST_SIZE=$size
+			LARGEST_FILE=$file
+		fi
+	done
+
+	if [ -z "$LARGEST_FILE" ]; then
+		echo -e "${RED_BRIGHT}Ошибка: нет .$MOD файлов${CLR_OFF}"
+		return 1
+	fi
+
+
+	echo -e "Установка: $(basename "$LARGEST_FILE")"
+	$opkg $install "$LARGEST_FILE" >/dev/null 2>&1 || {
+		echo -e "${RED_BRIGHT}Ошибка установки${CLR_OFF}"
+		return 1
+	}
+
+	# Второй файл
+	for file in $(find "$WORK_DIR" -name "*.${MOD}" -type f 2>/dev/null | grep -v "$LARGEST_FILE"); do
+		echo -e "Установка: $(basename "$file")"
+		$opkg $install "$file" >/dev/null 2>&1 || echo -e "${YELLOW}Предупреждение: не установлен $file${CLR_OFF}"
+		break
+	done
+
+	echo -e "${GREEN}ZeroBlock установлен. ${CLR_OFF}"
+	return 0
 }
 
 
-# Установка zeroblock с "защитой" от ТСПУ
+# Установка/обновление zeroblock из репозитория.
+# Вызывается ВСЕГДА, независимо от результата установки из архива.
+# Менеджер пакетов сам решает, надо ли обновлять:
+#   • версия в репо новее  → обновит
+#   • версия та же/старее  → ничего не сделает (rc=0, либо rc≠0 + пакет на месте)
+# Ошибка — только если rc≠0 и пакета нет.
 install_zb_repo() {
-
-	new_install=1
-
-	# Установка или обновление zeroblock из официального репозитория RouteRich
-	echo -e "→ Установка/обновление zeroblock luci-app-zeroblock из репозитория..."
+	echo -e "${GREEN}→ Установка/обновление zeroblock luci-app-zeroblock из репозитория...${CLR_OFF}"
 	if [ "$MOD" = "apk" ]; then
 		$opkg $install -u zeroblock luci-app-zeroblock > /tmp/opkg_install.log 2>&1
+		install_rc=$?
 	else
 		$opkg $install zeroblock luci-app-zeroblock > /tmp/opkg_install.log 2>&1
+		install_rc=$?
 		$opkg upgrade zeroblock luci-app-zeroblock >> /tmp/opkg_install.log 2>&1
 	fi
-	
-	# 6) Проверка установки
-	if $opkg $list_installed 2>/dev/null | grep -q "^zeroblock -"; then
-		echo -e "✓ zeroblock успешно установлен"
-	else
-		echo -e "✗ Ошибка: zeroblock не установился"
-		cat /tmp/opkg_install.log
-		return 1
+
+	if [ $install_rc -eq 0 ]; then
+		echo -e "✓ zeroblock установлен/актуален (репозиторий)"
+		return 0
 	fi
+
+	# Менеджер вернул ошибку — если пакет на месте, значит версия в репо та же/старее.
+	if zb_installed; then
+		echo -e "✓ zeroblock уже установлен (версия не ниже репозитория)"
+		return 0
+	fi
+
+	echo -e "✗ Ошибка: zeroblock не установлен"
+	cat /tmp/opkg_install.log
+	return 1
+}
+
+
+
+fetch_zeroblock_config() {
+	echo -e "→ Скачивание конфига zeroblock"
+	rm -f "$ZB_CONFIG_LOCAL"
+	if wget -q -O "$ZB_CONFIG_LOCAL" "$ZB_CONFIG_URL" && [ -s "$ZB_CONFIG_LOCAL" ]; then
+		echo -e "✓ Конфиг загружен"
+		return 0
+	fi
+	echo -e "${RED_BRIGHT}✗ Не удалось скачать конфиг: $ZB_CONFIG_URL${CLR_OFF}"
+	rm -f "$ZB_CONFIG_LOCAL"
+	return 1
 }
 
 # 32 случайных hex-символа
@@ -226,14 +327,13 @@ create_backup_dir() {
 create_backup() {
 	DATE_TIME=$(date +%Y_%m_%d-%H_%M_%S)
 	BACKUP_FILE="$BACKUP_DIR/${DATE_TIME}.tar.gz"
-	
+
 	echo -e "→ Создание штатного бэкапа через sysupgrade -b"
 	echo -e "  Файл: ${YELLOW}$BACKUP_FILE${CLR_OFF}"
-	
-	# Штатная команда OpenWRT для бэкапа конфигов
+
 	printf "  "
 	sysupgrade -b "$BACKUP_FILE"
-	
+
 	if [ $? -eq 0 ] && [ -f "$BACKUP_FILE" ]; then
 		printf "%b" "  ${GREEN}✓ Бэкап успешно создан${CLR_OFF}"
 		echo -e "  Размер: $(ls -lh "$BACKUP_FILE" | awk '{print $5}')"
@@ -244,45 +344,40 @@ create_backup() {
 	echo -e ""
 }
 
-# Функция проверки штатного бэкапа 
+# Функция проверки штатного бэкапа
 verify_backup() {
 	BACKUP_FILE="$1"
-	
+
 	echo -e "→ Проверка бэкапа: ${YELLOW}$BACKUP_FILE${CLR_OFF}"
-	
-	# Проверка 1: существует ли файл
+
 	if [ ! -f "$BACKUP_FILE" ]; then
 		echo -e "✗ Ошибка: файл бэкапа не найден"
 		return 1
 	fi
 	echo -e "  ✓ Файл существует"
-	
-	# Проверка 2: не нулевой ли размер
+
 	if [ ! -s "$BACKUP_FILE" ]; then
 		echo -e "✗ Ошибка: файл бэкапа пустой"
 		return 1
 	fi
 	echo -e "  ✓ Размер не нулевой"
-	
-	# Проверка 3: валидный ли tar.gz
+
 	if tar -tzf "$BACKUP_FILE" > /dev/null 2>&1; then
 		echo -e "  ✓ Архив валидный (tar.gz)"
 	else
 		echo -e "✗ Ошибка: архив повреждён или не tar.gz"
 		return 1
 	fi
-	
-	# Проверка 4: количество файлов в архиве (для информации)
+
 	FILE_COUNT=$(tar -tzf "$BACKUP_FILE" 2>/dev/null | wc -l)
 	echo -e "  ✓ Архив содержит $FILE_COUNT файлов/директорий"
-	
-	# Проверка 5: наличие ключевых конфигов (контрольная)
+
 	if tar -tzf "$BACKUP_FILE" 2>/dev/null | grep -q "etc/config/system"; then
 		echo -e "  ✓ Найдены ключевые конфиги (etc/config/)"
 	else
 		echo -e "  ⚠ Внимание: etc/config/ не обнаружен (возможно, так и задумано)"
 	fi
-	
+
 	echo -e  "  ${GREEN}✓ Бэкап прошёл проверку${CLR_OFF}"
 	echo -e ""
 	return 0
@@ -300,487 +395,25 @@ kill_annoying_services() {
 			/etc/init.d/"$service" disable 2>/dev/null
 			if echo -e "$service" | grep -q -i "zapret"; then printf "$add_spaces"; fi
 			echo -e "✓ $service остановлен и отключён"; printf "$add_spaces"
-		else
-			a=a
-			# echo -e "→ $service не найден, пропускаем"; printf "$add_spaces"
 		fi
 	done
 	echo -e ""
 }
 
-# Остановка zeroblock и удаление конфигов
+# Замена конфига zeroblock внешним файлом
 stop_and_rplce_config_zeroblock() {
-	# Остановка, если есть
-	# if [ -f /etc/init.d/zeroblock ]; then
-	#	/etc/init.d/zeroblock stop 2>/dev/null
-	#	/etc/init.d/zeroblock disable 2>/dev/null
 	echo -e "✓ zeroblock остановлен"
 
-# Замена конфига zeroblock
+	fetch_zeroblock_config || return 1
+
 	rm -f /etc/config/zeroblock
-	cat > /etc/config/zeroblock << 'EOF'
-config settings 'settings'
-	option log_level 'warn'
-	option show_trace_logs '0'
-	option health_enabled '1'
-	option health_interval '120'
-	option health_dns_check '1'
-	option health_clash_api_check '1'
-	option health_ping_ip '77.88.8.8 8.8.8.8'
-	option health_opera_host 'google.com'
-	option update_interval '1d'
-	option timeout_dnsmasq_restart '150'
-	option timeout_xray_check '60'
-	option disable_startup_check '0'
-	option manage_xray '0'
-	option update_time '09:00'
-	option api 'v2'
-	option enable_bad_interface_monitoring '0'
-	option download_lists_via_proxy '0'
-	option auto_fallback_two_stage '1'
-	option whitelist_probe_max '100'
-	option lists_failure_mode 'degrade'
-	option timeout_singbox_check '60'
-	option timeout_singbox_kill '15'
-	option health_dns_server_check '0'
-	option health_dns_test_host 'ya.ru'
-	option dns_query_timeout '15'
-	option singbox_double_check '0'
-	option singbox_double_check_delay '15'
-	option lists_tls_insecure '0'
-	option opera_proxy_enabled '1'
-	option timeouts_forced_to_max_v4 '1'
-	option text_lists_migrated '1'
-	option sub_max_proxies_capped '1'
-	option schema_version '53'
-	option autoremove_static_lease_default_v1 '1'
-	option subscription_ua_migrated_v2 '1'
-	option subscription_update_interval 'off'
-	option whitelist_bootstrap_max_attempts '10'
-	option health_opera '0'
-	option whitelist_bootstrap_dns_server '77.88.8.8'
-	option whitelist_bootstrap_dns_via_whitelist '0'
-	option dns_recovery_enabled '1'
-	option dns_recovery_mode 'permanent'
-	option dns_recovery_main_candidates_enabled '0'
-	option dns_recovery_bootstrap_candidates_enabled '0'
-	option wait_for_default_route '0'
-	option health_clash_api_timeout '5'
-	option health_generate204_timeout '3'
-	option subscription_via_yandex_translate '0'
-	option auto_fallback_source 'url'
-	option whitelist_bootstrap_dns_type 'udp'
-	option timeout_dns_bootstrap_probe_start '5'
-	option timeout_dns_bootstrap_probe_stop '1'
-	option show_soft_matrix_editor '0'
-	option soft_decision_matrix_enabled '0'
-	option soft_routing_matrix_enabled '0'
-	option show_custom_config_editor '0'
-	option dns_benchmark_parallelism '8'
-	option log_config_proxies '1'
-	option log_disable_fakeip '1'
-	option log_proxy_orchestrator '1'
-	option log_subscription_parser '1'
-	option log_xray_generator '1'
-	option memory_instrumentation '0'
-	option tailscale_rescue_fail_threshold '2'
-	option tailscale_rescue_recover_threshold '5'
-	option tailscale_rescue_require_control_url '0'
-	option tailscale_rescue_direct_url 'https://rc.routerich.ru'
-	option tailscale_rescue_control_url 'https://controlplane.tailscale.com'
-
-config section 'RUSSIA'
-	option connection_type 'vpn'
-	option dscp_enabled '0'
-	option interface 'pppoe-wan'
-	option enable_mixed_proxy '0'
-	option dns_type 'udp'
-	option dns_server '77.88.8.8'
-	option dns_via_outbound '0'
-	option dns_runtime_fallback_enabled '0'
-	option disable_fakeip '1'
-	option per_section_tproxy '0'
-	option no_sniff '0'
-	option force_cidr_community '0'
-	option community_lists_invert '0'
-	option user_domain_list_type 'text'
-	list user_domains_text 'keyword:yandex'
-	list user_domains_text 'keyword:.ya.'
-	list user_domains_text 'keyword:icq.'
-	option enable_user_lists '0'
-	option enable_exclusions '0'
-	option catch_all '0'
-	option parental_control '0'
-	option tls_spoof_method 'wrong-sequence'
-	option ipv6_enabled '0'
-	option failover_enabled '0'
-	option enabled '1'
-
-config section 'AI'
-	option connection_type 'proxy'
-	option dscp_enabled '0'
-	option proxy_config_type 'outbound'
-	option outbound_json '{"type":"http","server":"127.0.0.1","server_port":18080}'
-	option speed_test_enabled '0'
-	option enable_udp_over_tcp '0'
-	option enable_mixed_proxy '0'
-	option disable_fakeip '0'
-	option per_section_tproxy '0'
-	option no_sniff '0'
-	list community_lists 'ai'
-	option community_lists_invert '0'
-	option enable_user_lists '0'
-	option enable_exclusions '0'
-	option catch_all '0'
-	option parental_control '0'
-	option tls_spoof_method 'wrong-sequence'
-	option ipv6_enabled '0'
-	option failover_enabled '0'
-	option enabled '1'
-	option dns_type 'dot'
-	option dns_server 'cloudflare-dns.com'
-	option dns_via_outbound '1'
-	option dns_runtime_fallback_enabled '0'
-	option bootstrap_dns_type 'dot'
-	option bootstrap_dns_server '1.1.1.1'
-	option bootstrap_via_outbound '1'
-	option user_domain_list_type 'text'
-	list user_domains_text '.microsoft'
-	list user_domains_text 'microsoft.com'
-	list user_domains_text 'copilot.microsoft.com'
-	list user_domains_text 'admin.microsoft.com'
-	list user_domains_text 'arc.msn.com'
-	list user_domains_text 'browser.events.data.microsoft.com'
-	list user_domains_text 'browser.pipe.aria.microsoft.com'
-	list user_domains_text 'graph.microsoft.com'
-	list user_domains_text 'login.live.com'
-	list user_domains_text 'login.microsoftonline.com'
-	list user_domains_text 'res.cdn.office.net'
-	list user_domains_text 'res.public.onecdn.static.microsoft'
-	list user_domains_text 'substrate.office.com'
-
-config section 'MESSENGERS'
-	option connection_type 'vpn'
-	option force_disable_fakeip '1'
-	list server_community_lists 'geoblock'
-	list server_community_lists 'ai'
-	option disable_fakeip '1'
-	option dscp_enabled '0'
-	option enable_mixed_proxy '0'
-	option per_section_tproxy '0'
-	option no_sniff '0'
-	option community_lists_invert '0'
-	option enable_user_lists '0'
-	option enable_exclusions '0'
-	option parental_control '0'
-	option failover_enabled '0'
-	option user_subnet_list_type 'text'
-	option enabled '1'
-	option catch_all '0'
-	option tls_spoof_method 'wrong-sequence'
-	option ipv6_enabled '0'
-	list user_subnets_text '# TELEGRAM #'
-	list user_subnets_text '############'
-	list user_subnets_text '# IPv4-подсети Telegram'
-	list user_subnets_text '5.28.128.0/17'
-	list user_subnets_text '91.105.192.0/23'
-	list user_subnets_text '91.108.4.0/22'
-	list user_subnets_text '91.108.8.0/22'
-	list user_subnets_text '91.108.12.0/22'
-	list user_subnets_text '91.108.16.0/22'
-	list user_subnets_text '91.108.20.0/22'
-	list user_subnets_text '91.108.56.0/22'
-	list user_subnets_text '95.161.64.0/20'
-	list user_subnets_text '149.154.160.0/20'
-	list user_subnets_text '185.76.151.0/24'
-	list user_subnets_text '# IPv6-подсети Telegram'
-	list user_subnets_text '2001:67c:4e8::/48'
-	list user_subnets_text '2001:b28:f23c::/48'
-	list user_subnets_text '2001:b28:f23d::/48'
-	list user_subnets_text '2001:b28:f23f::/48'
-	list user_subnets_text '2a0a:f280::/32'
-	list community_lists 'messengers'
-	list community_lists 'meta'
-	option interface 'awg10'
-
-config section 'opera'
-	option enabled '1'
-	option connection_type 'proxy'
-	option proxy_config_type 'outbound'
-	option outbound_json '{"type":"http","server":"127.0.0.1","server_port":18080}'
-	option force_disable_fakeip '0'
-	list server_community_lists 'geoblock'
-	list server_community_lists 'ai'
-	option disable_fakeip '0'
-	option dscp_enabled '0'
-	option enable_udp_over_tcp '0'
-	option enable_mixed_proxy '0'
-	option per_section_tproxy '0'
-	option no_sniff '0'
-	option community_lists_invert '0'
-	option enable_user_lists '0'
-	option enable_exclusions '0'
-	option catch_all '0'
-	option parental_control '0'
-	option tls_spoof_method 'wrong-sequence'
-	option ipv6_enabled '0'
-	option failover_enabled '0'
-	option user_domain_list_type 'disabled'
-	option speed_test_enabled '0'
-	list community_lists 'art'
-	list community_lists 'geoblock'
-	list community_lists 'games'
-	list community_lists 'music'
-	list community_lists 'news'
-	list community_lists 'porn'
-	list community_lists 'repo'
-	list community_lists 'shop'
-	list community_lists 'socials'
-	list community_lists 'video'
-	list community_lists 'cdn_aws'
-	list community_lists 'cdn_cloudflare'
-	list community_lists 'cdn_github'
-
-config section 'awg10'
-	option enabled '1'
-	option force_disable_fakeip '0'
-	option connection_type 'vpn'
-	option interface 'awg10'
-	list server_community_lists 'socials'
-	list server_community_lists 'block'
-	list server_community_lists 'porn'
-	list server_community_lists 'news'
-	list server_community_lists 'anime'
-	list server_community_lists 'youtube'
-	list server_community_lists 'discord'
-	list server_community_lists 'meta'
-	list server_community_lists 'video'
-	list server_community_lists 'messengers'
-	list server_community_lists 'googleplay'
-	option disable_fakeip '0'
-	option dscp_enabled '0'
-	option enable_mixed_proxy '0'
-	option per_section_tproxy '0'
-	option no_sniff '0'
-	option community_lists_invert '0'
-	option enable_user_lists '0'
-	option user_domain_list_type 'text'
-	list user_domains_text 'kino.watch'
-	option enable_exclusions '0'
-	option parental_control '0'
-	option failover_enabled '0'
-	option catch_all '0'
-	option tls_spoof_method 'wrong-sequence'
-	option ipv6_enabled '0'
-	list community_lists 'anime'
-	list community_lists 'block'
-	list community_lists 'discord'
-	list community_lists 'googleplay'
-	list community_lists 'torrent'
-	list community_lists 'youtube'
-
-config section 'GEOHIDE_DNS'
-	option connection_type 'vpn'
-	option dscp_enabled '0'
-	option interface 'pppoe-wan'
-	option enable_mixed_proxy '0'
-	option dns_type 'doh'
-	option dns_server 'eu.geohide.ru'
-	option dns_via_outbound '0'
-	option dns_runtime_fallback_enabled '0'
-	option bootstrap_dns_type 'doh'
-	option bootstrap_dns_server '9.9.9.9'
-	option bootstrap_via_outbound '0'
-	option disable_fakeip '0'
-	option per_section_tproxy '0'
-	option no_sniff '0'
-	option force_cidr_community '0'
-	option community_lists_invert '0'
-	option enable_user_lists '1'
-	option enable_exclusions '0'
-	option catch_all '0'
-	option parental_control '0'
-	option tls_spoof_method 'wrong-sequence'
-	option ipv6_enabled '0'
-	option failover_enabled '0'
-	option enabled '1'
-	list user_lists 'https://geohide.ru/ru/domains.txt'
-
-config section 'MALW_DNS'
-	option connection_type 'vpn'
-	option dscp_enabled '0'
-	option interface 'pppoe-wan'
-	option enable_mixed_proxy '0'
-	option dns_type 'doh'
-	option dns_server 'dns.malw.link'
-	option dns_via_outbound '0'
-	option dns_runtime_fallback_enabled '0'
-	option bootstrap_dns_type 'doh'
-	option bootstrap_dns_server '9.9.9.9'
-	option bootstrap_via_outbound '0'
-	option disable_fakeip '0'
-	option per_section_tproxy '0'
-	option no_sniff '0'
-	option force_cidr_community '0'
-	option community_lists_invert '0'
-	option enable_user_lists '1'
-	option enable_exclusions '0'
-	option catch_all '0'
-	option parental_control '0'
-	option tls_spoof_method 'wrong-sequence'
-	option ipv6_enabled '0'
-	option failover_enabled '0'
-	option enabled '1'
-	list user_lists '/root/malw_parser/malwhosts.txt'
-
-config section 'XBOX_DNS'
-	option connection_type 'vpn'
-	option dscp_enabled '0'
-	option interface 'pppoe-wan'
-	option enable_mixed_proxy '0'
-	option dns_type 'doh'
-	option dns_server 'xbox-dns.ru'
-	option dns_via_outbound '0'
-	option dns_runtime_fallback_enabled '0'
-	option bootstrap_dns_type 'doh'
-	option bootstrap_dns_server '1.1.1.1'
-	option bootstrap_via_outbound '0'
-	option disable_fakeip '0'
-	option per_section_tproxy '0'
-	option no_sniff '0'
-	option force_cidr_community '0'
-	option community_lists_invert '0'
-	option enable_user_lists '0'
-	option enable_exclusions '0'
-	option catch_all '0'
-	option parental_control '0'
-	option tls_spoof_method 'wrong-sequence'
-	option ipv6_enabled '0'
-	option failover_enabled '0'
-	option enabled '1'
-
-config auto_config 'auto_config'
-	option opera_auto_config '1'
-	option awg_auto_config '1'
-	option xray_auto_config '0'
-	option zapret2_auto_config '1'
-	option trusttunnel_auto_config '0'
-	option naive_auto_config '0'
-	option zapret2_auto_strategies '0'
-	option opera_ownership_repair_pending '0'
-	option xray_ownership_repair_pending '0'
-	option awg_ownership_repair_pending '0'
-	option amnezia_premium_importer_auto_config '0'
-	option fptn_auto_config '0'
-	option happwner_bridge_auto_config '0'
-	option opera_suppressed '1'
-	option sections_auto_load '0'
-	option openflux_auto_config '0'
-	option strongswan_auto_config '0'
-
-config dashboard 'dashboard'
-
-config diagnostic 'diagnostic'
-
-config engine 'engine'
-	option dns_type 'doq'
-	option dns_server 'dns.nextdns.io'
-	option bootstrap_dns_server '1.0.0.1'
-	option dns_rewrite_ttl '60'
-	option dns_strategy 'ipv4_only'
-	option autoremove_static_lease '1'
-	option clash_api_enabled '1'
-	option clash_api_port '9090'
-	option tproxy_mark '0x10000'
-	option direct_mark '0x20000'
-	option bt_mark '0x40000'
-	option ctmark_dns '0x10000'
-	option ctmark_bt '0x40000'
-	option disable_output_conntrack_rules '0'
-	option disable_quic '1'
-	option disable_quic_gso '0'
-	option MemoryMax '0'
-	option MemoryHigh '0'
-	option ulimit_v '0'
-	option tls_fragment '0'
-	option tls_record_fragment '0'
-	option desync_mark '0x40000000'
-	option log_level 'warn'
-	option dns_hijack '1'
-	option enable_output_network_interface '0'
-	option proxy_router_traffic '0'
-	option ipv6_enabled '0'
-	option discord_voice '1'
-	option meta_force_cidr '1'
-	option exclude_bittorrent '1'
-	option exclude_ntp '1'
-	option singbox_logging '0'
-	option xray_logging '0'
-	option testing_url 'http://connectivitycheck.platform.hicloud.com/generate_204'
-	option trusttunnel_logging '0'
-	option fakeip_query_type_filter '1'
-	option xray_path '/usr/bin/xray'
-	option trusttunnel_path '/usr/bin/trusttunnel_client'
-	option custom_config_dir '/etc/zeroblock/sing-box.d'
-	option dpi_check_timeout '15'
-	option adblock_convert_timeout '300'
-	option fallback_probe_timeout_default '3'
-	option singbox_startup_timeout '150'
-	option xray_startup_timeout '60'
-	option trusttunnel_startup_timeout '60'
-	option version_check_timeout '31'
-	option bootstrap_port_free_timeout '6'
-	option singbox_sighup_wait_timeout '16'
-	option subscription_timeout '60'
-	option subscription_max_proxies '100'
-	option subscription_user_agent 'Happ'
-	option subscription_tls_insecure '0'
-	option enable_yacd '1'
-	option naive_startup_timeout '8'
-	list source_network_interfaces 'br-lan'
-	option naive_logging '0'
-	option global_exclude_mode 'route'
-	option GOMEMLIMIT '0'
-	option xray_fragment '0'
-	option bootstrap_readiness_timeout '30'
-	option dns_runtime_fallback_enabled '0'
-	option bootstrap_dns_type 'doh'
-	option use_zeroblock_dns_directly '0'
-	option dns_optimistic_cache '0'
-	option block_dot_doq '0'
-	option exclude_ipsec '0'
-	option fptn_logging '0'
-	option nofile_limit '65535'
-	option udp_mapping 'endpoint_independent'
-	option udp_filtering 'endpoint_independent'
-	option udp_nat_max '0'
-	option startup_direct_probe_timeout '3'
-	option foreign_singbox_stop_timeout '5'
-	option singbox_version_timeout '10'
-	option xray_version_timeout '10'
-	option trusttunnel_version_timeout '10'
-	option naive_version_timeout '10'
-	option naive_hash_timeout '10'
-	option singbox_transport_check_timeout '10'
-	option fptn_status_secret '__FPTN_SECRET__'
-	option openflux_logging '0'
-	option openflux_path '/usr/bin/universal-bypass-tool'
-	option openflux_startup_timeout '8'
-	option global_excluded_src_dns_hijack '1'
-	option tailscale_rescue_enabled '0'
-	option clash_ui_download_url 'https://files.routerich.ru/zb/yacd.zip'
-	option clash_ui_download_url_locked '0'
-	option yacd_secret_key '__YACD_SECRET__'
-EOF
-
+	cp "$ZB_CONFIG_LOCAL" /etc/config/zeroblock
+	chmod 600 /etc/config/zeroblock
 	sed -i -e "s/__FPTN_SECRET__/$(random_hex)/" -e "s/__YACD_SECRET__/$(random_hex)/" /etc/config/zeroblock
+
 	echo -e "✓ Конфиг zeroblock заменён"
-
-	# /etc/init.d/zeroblock start 2>/dev/null
-	# /etc/init.d/zeroblock enable 2>/dev/null
 	echo -e "✓ zeroblock запущен"
-	# fi
-
+	return 0
 }
 
 # Ожидание завершения автонастройки zeroblock
@@ -788,52 +421,52 @@ wait_zeroblock_ready() {
 	/etc/init.d/zeroblock start
 	local timeout=120  # 2 минуты
 	local elapsed=0
-	
+
 	echo -n "→ Ожидание автонастройки zeroblock (макс. 2 минуты)"
 
-	
 	while [ $elapsed -lt $timeout ]; do
 		if uci show zeroblock 2>/dev/null | grep -q "zeroblock.AI1=section" && \
 		   uci show zeroblock 2>/dev/null | grep -q "zeroblock.MESSENGERS1=section"; then
 			echo -e ""
 			echo -e "✓ Автонастройка завершена (через ${elapsed} сек)"
-			uci set zeroblock.auto_config.sections_auto_load='0' 
+			uci set zeroblock.auto_config.sections_auto_load='0'
 			uci commit zeroblock
 			uci commit luci
 			return 0
 		fi
-		
+
 		echo -n "."
 		sleep 2
 		elapsed=$((elapsed + 2))
 	done
-	
+
 	echo -e ""
-	echo -e "${YELLOW}⚠ Таймаут: автонастройка не завершилась за 2 минуты${CLR_OFF}"
 	return 1
 }
 
 # Управление DNS (аргумент = IP DNS сервера, или recovery = восстановление)
 dns_redirect() {
-	# если передан аргумент 'recovery' для восстановления DNS 
-	if [ "$1" = "recovery" ]; then
-		# Восстановление
+	if [ "$1" = "recovery" ] && [ "$NOBACKUP" = "" ]; then
 		if [ -f /tmp/dhcp.bak ]; then
 			cp /tmp/dhcp.bak /etc/config/dhcp
 			rm /tmp/dhcp.bak
 			/etc/init.d/dnsmasq restart >/dev/null 2>&1
 			echo -e "✓ DNS конфиг восстановлен"
 		fi
-		
+
 	elif echo -e "$1" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$'; then
-		# Бэкап
-		cp /etc/config/dhcp /tmp/dhcp.bak 2>/dev/null
-		
+		retval="$(uci get dhcp.@dnsmasq[0].server 2>/dev/null | tr -d '[:space:]')"
+		if [ -n "$retval" ]; then
+			cp /etc/config/dhcp /tmp/dhcp.bak 2>/dev/null
+			NOBACKUP=""
+		else
+			echo -e "✗ Передан DNS ${1}. Архивация пропущена."
+			NOBACKUP="1"
+		fi
+
 		/etc/init.d/zeroblock stop >/dev/null 2>&1
 		sleep 3
-		
-		# Замена SNS
-		#uci set dhcp.@dnsmasq[0].server="$1"
+
 		uci set dhcp.@dnsmasq[0].noresolv="1"
 		uci -q del dhcp.@dnsmasq[0].server
 		uci add_list dhcp.@dnsmasq[0].server="$1"
@@ -842,7 +475,7 @@ dns_redirect() {
 		uci commit luci
 		sleep 1
 		/etc/init.d/dnsmasq restart >/dev/null 2>&1
-		if [ "$(uci get dhcp.@dnsmasq[0].server)" = "$1" ]; then 
+		if [ "$(uci get dhcp.@dnsmasq[0].server)" = "$1" ]; then
 			echo -e "✓ DNS переключен на $1"
 		fi
 	fi
@@ -851,13 +484,10 @@ dns_redirect() {
 # Обновление меню LuCI после установки пакетов
 refresh_luci() {
 	echo -e "→ Обновление меню LuCI..."
-	
-	# Перезапуск rpcd (отвечает за API и меню)
-	/etc/init.d/rpcd reload
 
-	# Перезапуск uhttpd (веб-сервер)
+	/etc/init.d/rpcd reload
 	/etc/init.d/uhttpd reload
-	
+
 	rm -rf /tmp/luci-modulecache/ 2>/dev/null
 	rm -f /tmp/luci-indexcache.json 2>/dev/null
 	/etc/init.d/rpcd reload >/dev/null 2>&1
@@ -875,18 +505,18 @@ draw_main_menu() {
 	echo -e "${CYAN}=======================================${CLR_OFF}"
 	echo -e ""
 	echo -e "  ${GREEN}1${CLR_OFF} — Установить и настроить ZeroBlock"
-	
+
 	BACKUP_COUNT=$(ls "$BACKUP_DIR"/*.tar.gz 2>/dev/null | wc -l)
 	if [ "$BACKUP_COUNT" -gt 0 ]; then
 		echo -e "  ${GREEN}2${CLR_OFF} — Восстановить настройки из бэкапа"
 	else
 		echo -e "  ${YELLOW}2${CLR_OFF} — Восстановить настройки из бэкапа ${YELLOW}[бэкапы отсутствуют]${CLR_OFF}"
 	fi
-	
+
 	echo -e "  ${RED_BRIGHT}0${CLR_OFF} — Выход"
 	echo -e ""
 	echo -e -n "${CYAN}Введите номер пункта меню: ${CLR_OFF}"
-	
+
 	read input
 	case "$input" in
 		1)  echo -e ""
@@ -895,14 +525,13 @@ draw_main_menu() {
 			;;
 		2) if [ "$BACKUP_COUNT" -gt 0 ]; then
 				echo -e ""; echo -e "${GREEN}→ Запуск восстановления...${CLR_OFF}"; draw_restore_menu
-			else menu; fi; ;;
+			else draw_main_menu; fi; ;;
 		0) echo -e ""; echo -e "${GREEN}→ Выход${CLR_OFF}"; echo -e ""; exit 0; ;;
 		*) draw_main_menu; ;;
 	esac
 }
 
 draw_restore_menu() {
-	# Формируем список бэкапов в одну строку через |
 	BACKUP_LIST=""
 	TOTAL=0
 	for f in $(ls -1 "$BACKUP_DIR"/*.tar.gz 2>/dev/null | sort -r); do
@@ -927,11 +556,10 @@ draw_restore_menu() {
 			printf "%b\n" ""
 			printf "%bВведите номер пункта меню: %b" "${CYAN}" "${CLR_OFF}"
 			read choice
-			[ "$choice" = "0" ] && menu
+			[ "$choice" = "0" ] && draw_main_menu
 			continue
 		fi
 
-		# Выводим список
 		NUM=1
 		SAVED_IFS="$IFS"
 		IFS='|'
@@ -951,21 +579,19 @@ draw_restore_menu() {
 		printf "%bВведите номер пункта меню: %b" "${CYAN}" "${CLR_OFF}"
 		read choice
 
-		# Выход
 		[ "$choice" = "0" ] && draw_main_menu && return
 
-		# Удаление старых
 		if [ "$choice" = "1111" ]; then
 			printf "%b" "${RED_BRIGHT}ВЫ УВЕРЕНЫ? (y/n): ${CLR_OFF}"
 			read absolutly
-			if [ "$absolutly" != "y" ]; then 
+			if [ "$absolutly" != "y" ]; then
 				draw_restore_menu
 			fi
 
 			if [ $TOTAL -gt 2 ]; then
 				TMP_DIR="/tmp/backup_tmp_$$"
 				mkdir -p "$TMP_DIR"
-				
+
 				NUM=1
 				SAVED_IFS="$IFS"
 				IFS='|'
@@ -976,22 +602,18 @@ draw_restore_menu() {
 					NUM=$((NUM + 1))
 				done
 				IFS="$SAVED_IFS"
-				
-				# Удаляем всё
+
 				rm -rf "$BACKUP_DIR"/*
-				
-				# Возвращаем два файла
 				cp "$TMP_DIR"/* "$BACKUP_DIR/"
 				rm -rf "$TMP_DIR"
-				
-				# Пересобираем BACKUP_LIST
+
 				BACKUP_LIST=""
 				TOTAL=0
 				for f in $(ls -1 "$BACKUP_DIR"/*.tar.gz 2>/dev/null | sort -r); do
 					[ -z "$BACKUP_LIST" ] && BACKUP_LIST="$f" || BACKUP_LIST="$BACKUP_LIST|$f"
 					TOTAL=$((TOTAL + 1))
 				done
-				
+
 				printf "%b✓ Оставлены первый и последний бэкап (%d шт)%b\n" "${GREEN}" "$TOTAL" "${CLR_OFF}"
 				sleep 1
 			else
@@ -1001,7 +623,6 @@ draw_restore_menu() {
 			continue
 		fi
 
-		# Проверка, что введено число в диапазоне
 		if [ "$choice" -ge 1 ] 2>/dev/null && [ "$choice" -le $TOTAL ]; then
 			SELECTED=$(echo -e "$BACKUP_LIST" | cut -d'|' -f"$choice")
 			NAME=$(basename "$SELECTED" .tar.gz)
@@ -1028,31 +649,12 @@ draw_restore_menu() {
 	done
 }
 
-# Дополнительные действия 
+# Дополнительные действия
 on_the_end() {
 
-	#ubus call zeroblock flush_conntrack >/dev/null 2>&1
-	# /etc/init.d/zeroblock stop >/dev/null 2>&1
-	
-	# "Улучшаем" списки собщества
-	# uci delete zeroblock.awg10.community_lists
-	# uci delete zeroblock.opera.community_lists
-	# sleep 1
-	# uci commit
-
-	# awg10.community_lists
-	# for item in $awg10_community_lists; do
-	#	uci add_list zeroblock.awg10.community_lists="$item"
-	# done; sleep 1; uci commit
-
-	# opera.community_lists
-	# for item in $opera_community_lists; do
-	#	uci add_list zeroblock.opera.community_lists="$item"
-	# done; sleep 1; uci commit; uci commit luci;	sleep 1
-    
+    # Изменяем параметры awg10 (это сеть, а не конфиг zeroblock)
 	restore_awg10
 
-    # Изменяем параметры awg10
 	echo "→ Изменяем параметры awg10"
     uci set network.awg10.mtu='1280'
 	uci set network.awg10.addresses='172.16.0.2'
@@ -1063,7 +665,7 @@ on_the_end() {
     uci commit network
 	echo "✓ Параметры awg10 успешно изменены"
 
-	# Устанавливаем в секции GEOHIDE_DNS, MALW_DNS. RUSSIA WAN-интерфейс
+	# Устанавливаем в секции GEOHIDE_DNS, MALW_DNS, RUSSIA WAN-интерфейс
 	WAN_IF=$(ubus call network.interface.wan status 2>/dev/null | jsonfilter -e '@.l3_device')
 	[ -z "$WAN_IF" ] && WAN_IF=$(uci -q get network.wan.device || uci -q get network.wan.ifname)
 	echo "→ WAN interface: $WAN_IF"
@@ -1073,9 +675,8 @@ on_the_end() {
 	uci set zeroblock.XBOX_DNS.interface="${WAN_IF}"
 	uci commit
 	sleep 2
-	echo "→ Перезапускаем ZeroBlock"
-	# ubus call zeroblock reload '{"scope":"full"}'
-    
+	/etc/init.d/opera-proxy restart
+	
 echo -e "
 ${YELLOW}При отсутствии ZeroBlock в меню \"Службы\" - обновите страницу.
 Если обновление не помогло - перелогиньтесь.
@@ -1085,13 +686,55 @@ ${CLR_OFF}"
 
 	printf "Лог установки сохранён в \033[33m%s\033[0m\n" "$LOG_FILE"
 	echo ""
+
+}
+
+
+# ---- ФУНЦИЯ ЭКСПОРТА КОНФИГУРАЦИЙ ----
+export_configs() {
+
+
+# ---- OPERA-PROXY ----
+
+	rm -f /etc/init.d/opera-proxy
+	cat > /etc/init.d/opera-proxy << 'EOF'
+#!/bin/sh /etc/rc.common
+
+USE_PROCD=1
+START=95
+STOP=10
+
+PROG=/usr/bin/opera-proxy
+COUNTRY=EU
+BIND=127.0.0.1
+PORT=18080
+
+start_service() {
+	procd_open_instance
+	procd_set_param command "$PROG" \
+		-verbosity 50 \
+		-country "$COUNTRY" \
+		-bind-address "$BIND:$PORT" \
+		-server-selection-timeout 10s
+	procd_set_param respawn 3600 5 0
+	procd_set_param stderr 1
+	procd_set_param stdout 1
+	procd_close_instance
+}
+
+EOF
+
+	sleep 1
+	chmod +x /etc/init.d/opera-proxy
+
 }
 
 # ============================================
 # MAIN
 # ============================================
 
-draw_main_menu
+if [ "$1" != "-q" ]; then draw_main_menu; fi
+export_configs
 create_backup_dir
 create_backup
 verify_backup "${BACKUP_FILE}"
@@ -1104,7 +747,6 @@ else
 	find /etc/zeroblock -maxdepth 1 -type f -exec rm -f -- {} +
 fi
 kill_annoying_services
-# Сбрасываем Зероблок
 echo "→ Сбрасываем настройки ZeroBlock"
 ubus call zeroblock restore_to_default >/dev/null 2>&1
 [ "$KEEP_AWG10" = 1 ] || del_awg10
@@ -1112,25 +754,36 @@ dns_redirect "${TEMP_DNS}"
 sleep 5
 opkg_update
 install_prereq
-install_rrws
 install_malwdns
-install_zb_repo
-stop_and_rplce_config_zeroblock
-wait_zeroblock_ready
 dns_redirect "recovery"
+install_zb_repo
+
+# Критическая проверка: zeroblock обязан быть установлен
+if ! zb_installed; then
+	echo -e "${RED_BRIGHT}✗ КРИТИЧЕСКАЯ ОШИБКА: zeroblock не установлен ни из архива, ни из репозитория${CLR_OFF}"
+	dns_redirect "recovery"
+	echo -e "${YELLOW}Перезагрузка отменена. Лог: $LOG_FILE${CLR_OFF}"
+	exit 1
+fi
+
+# Замена конфига zeroblock из внешнего файла
+if ! stop_and_rplce_config_zeroblock; then
+	echo -e "${RED_BRIGHT}✗ КРИТИЧЕСКАЯ ОШИБКА: конфиг zeroblock не применён${CLR_OFF}"
+	dns_redirect "recovery"
+	echo -e "${YELLOW}Перезагрузка отменена. Лог: $LOG_FILE${CLR_OFF}"
+	exit 1
+fi
+wait_zeroblock_ready
 refresh_luci
 on_the_end
 # после установки ZeroBlock, чтобы watchdog не мешал ему настраивать WARP
 install_warp_watchdog
 
-#echo "→ Перезапуск сети"
-#service network restart
 echo -e "=== КОНЕЦ ==="
 echo -e ""
-# ЧИСТИМ ЛОГФАЙЛ
 sed -i -E 's/\x1b\[[0-9;?]*[a-zA-Z]//g' "$LOG_FILE"
 uci commit
-new_install=1
-[ "$new_install" = "1" ] && echo -e  "===${RED_BRIGHT} РОУТЕР БУДЕТ ПЕРЕЗАГРУЖЕН ЧЕРЕЗ 10 СЕКУНД! ${CLR_OFF}=== " && sleep 10 && reboot && exit
-
+echo -e  "===${RED_BRIGHT} РОУТЕР БУДЕТ ПЕРЕЗАГРУЖЕН ЧЕРЕЗ 10 СЕКУНД! ${CLR_OFF}=== "
+sleep 10
+reboot
 exit 0
