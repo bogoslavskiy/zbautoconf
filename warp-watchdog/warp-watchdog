@@ -77,8 +77,10 @@ OPERA_EVERY=15
 OPERA_NETS="77.111.240.0/20"
 OPERA_TABLE=1205
 TG_API_URL="https://api.telegram.org/bot/getMe"   # answers {"ok":false,...} 404
-# pinned: name lookups bound to the tunnel interface often fail
-TG_API_RESOLVE="api.telegram.org:443:149.154.166.110,149.154.167.220"
+# pinned: name lookups bound to the tunnel interface often fail. Each address is tried on
+# its own: with several in one --resolve, curl sticks to the first one when its TLS stalls
+# (149.154.166.110 went dead by 2026-11-27 and made every check fail).
+TG_API_IPS=${TG_API_IPS:-"149.154.167.220 149.154.166.110"}
 TG_API_SLOW=2.5                  # seconds; normally 0.3-1.4 through WARP
 TG_API_FAILS=2
 AI_URL="https://chatgpt.com/cdn-cgi/trace"
@@ -165,12 +167,14 @@ tg_switch() {
 # 0 = valid and fast, 1 = broken or slow, 2 = could not tell (DNS failed)
 tg_api() {
 	tg_api_s=""
-	b=$(curl -4 -s --interface "$IFACE" -m 5 --resolve "$TG_API_RESOLVE" -w ' %{time_total}' "$TG_API_URL" 2>/dev/null)
-	rc=$?
-	[ $rc -eq 6 ] && return 2
-	tg_api_s=${b##* }
-	echo "$b" | grep -q '"ok":false' || return 1
-	awk -v t="$tg_api_s" -v m="$TG_API_SLOW" 'BEGIN { exit !(t <= m) }'
+	for ip in $TG_API_IPS; do
+		b=$(curl -4 -s --interface "$IFACE" -m 3 --resolve "api.telegram.org:443:$ip" \
+			-w ' %{time_total}' "$TG_API_URL" 2>/dev/null)
+		tg_api_s=${b##* }
+		echo "$b" | grep -q '"ok":false' || continue
+		awk -v t="$tg_api_s" -v m="$TG_API_SLOW" 'BEGIN { exit !(t <= m) }' && return 0
+	done
+	return 1
 }
 
 # Cloudflare site the tunnel exits from, e.g. HEL; empty if the trace failed
