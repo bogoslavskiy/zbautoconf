@@ -160,6 +160,14 @@ opkg_update(){
 
 install_warp_watchdog() {
     # Устанавливаем WARP watchdog: он сам меняет адрес/узел WARP, когда Telegram и др. ломаются.
+    # Запасные туннели WARP (awg11, awg12) строятся по образцу awg10: ждём, пока ZeroBlock
+    # его создаст, иначе watchdog встанет без запасных
+	echo -n "→ Ожидание WARP (awg10)"
+	for i in $(seq 1 36); do
+		uci -q get network.awg10 >/dev/null && break
+		echo -n "."; sleep 5
+	done
+	echo ""
     # Вторая попытка - если GitHub или сеть моргнули при первой
 	for try in 1 2; do
 		sh <(wget -qO- https://raw.githubusercontent.com/bogoslavskiy/zbautoconf/refs/heads/main/warp_watchdog.sh) noclear
