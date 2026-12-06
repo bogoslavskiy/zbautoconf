@@ -141,8 +141,24 @@ setup_spares() {
 	echo "$SPARES" > "$CONF/spares"
 	for s in $SPARES; do ifup $s; done
 	/etc/init.d/firewall reload >/dev/null 2>&1
-	/etc/init.d/zeroblock reload >/dev/null 2>&1
-	echo "✓ Spare WARP tunnels: $SPARES"
+	# ZeroBlock's rebuild fails while its DNS is not ready yet: check that the spares really
+	# are in its selectors, reload again if not (the watchdog keeps checking this later too)
+	first=${SPARES%% *}
+	for try in 1 2 3; do
+		/etc/init.d/zeroblock reload >/dev/null 2>&1
+		echo -n "→ Waiting for ZeroBlock to load the spare tunnels"
+		for i in $(seq 1 24); do
+			sleep 5; echo -n "."
+			curl -s -m 3 http://127.0.0.1:9090/proxies 2>/dev/null | grep -q -- "-vpn-$first\"" && break 2
+		done
+		echo ""
+	done
+	echo ""
+	if curl -s -m 3 http://127.0.0.1:9090/proxies 2>/dev/null | grep -q -- "-vpn-$first\""; then
+		echo "✓ Spare WARP tunnels: $SPARES (loaded in ZeroBlock)"
+	else
+		echo "✗ ZeroBlock has not loaded the spare tunnels yet: the watchdog will reload it"
+	fi
 }
 
 if [ "$1" = nospares ] || [ "$2" = nospares ]; then

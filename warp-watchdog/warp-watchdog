@@ -53,6 +53,7 @@ ACTIVE_FILE=$STATE/active        # the tunnel ZeroBlock's selectors point at
 CLASH=${CLASH:-127.0.0.1:9090}   # sing-box API (ZeroBlock's), switches the selectors
 SPARE_EVERY=15
 SPARE_DEEP_EVERY=60
+ZB_RELOAD_GAP=300                # ZeroBlock left the spares out: reload it at most this often
 REPAIR_GAP=120                   # a spare whose repair failed is tried again after this
 
 PROBE_IP=${PROBE_IP:-1.1.1.1}
@@ -96,6 +97,12 @@ TG_API_URL="https://api.telegram.org/bot/getMe"   # answers {"ok":false,...} 404
 # its own: with several in one --resolve, curl sticks to the first one when its TLS stalls
 # (149.154.166.110 went dead by 2026-11-27 and made every check fail).
 TG_API_IPS=${TG_API_IPS:-"149.154.167.220 149.154.166.110"}
+# Telegram's main DCs (DC2, DC4: comma = other addresses of the same DC). Telegram can refuse
+# new connections from a WARP exit while ping and api.telegram.org still answer: on
+# 2026-12-07 DC2/DC4 stayed silent through every HEL endpoint and voice messages hung.
+TG_DCS=${TG_DCS:-"149.154.167.51,149.154.167.41 149.154.167.91,149.154.167.92"}
+TG_DC_FAILS=2                    # checks in a row (10 s apart) before acting
+DC_REROLL_GAP=1800               # no spare passes: re-roll the live session at most this often
 TG_API_SLOW=2.5                  # seconds; normally 0.3-1.4 through WARP
 TG_API_FAILS=2
 AI_URL="https://chatgpt.com/cdn-cgi/trace"
@@ -194,6 +201,36 @@ tg_api() {
 	return 1
 }
 
+# Does Telegram itself answer through $IFACE? An unencrypted req_pq over MTProto's HTTP
+# transport (40 bytes out, ~100 back) must come back as resPQ. No account, no messages.
+mtproto_ok() {
+	f=$STATE/pq.$IFACE
+	{
+		printf '\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00'
+		printf "$(printf %08x "$(now)" | sed 's/\(..\)\(..\)\(..\)\(..\)/\\x\4\\x\3\\x\2\\x\1/')"
+		printf '\x14\x00\x00\x00\xf1\x8e\x7e\xbe'
+		head -c 16 /dev/urandom
+	} > "$f"
+	curl -4 -s --interface "$IFACE" -m 3 -H 'Content-Type: application/octet-stream' \
+		--data-binary @"$f" -o "$f.out" "http://$1:80/api" 2>/dev/null
+	r=$(hexdump -s 20 -n 4 -e '4/1 "%02x"' "$f.out" 2>/dev/null)
+	rm -f "$f" "$f.out"
+	[ "$r" = 63241605 ]
+}
+
+# 0 = every DC in $TG_DCS answered on one of its addresses; $tg_dc_bad lists the others
+tg_dc() {
+	tg_dc_bad=""
+	for dc in $TG_DCS; do
+		ok=0
+		for ip in $(echo "$dc" | tr , ' '); do
+			mtproto_ok "$ip" && { ok=1; break; }
+		done
+		[ $ok = 1 ] || tg_dc_bad="$tg_dc_bad ${dc%%,*}"
+	done
+	[ -z "$tg_dc_bad" ]
+}
+
 # Cloudflare site the tunnel exits from, e.g. HEL; empty if the trace failed
 colo() {
 	curl -4 -s --interface "$IFACE" -m 4 --resolve "$TRACE_RESOLVE" \
@@ -245,6 +282,7 @@ reroll() {
 		awg set "$IFACE" listen-port $(( RANDOM % 25000 + 30000 )) || return 1
 		apply "$rr_ep" || return 1
 		c=$(wait_colo)
+		tg_dc_bad=""
 		if [ -z "$c" ]; then
 			why="tunnel did not come back"
 			bench "$rr_ep"
@@ -254,14 +292,15 @@ reroll() {
 			mark_ru "$rr_ep"
 			# the tunnel works there: the next try moves on from this subnet
 			rr_cur=$rr_ep
-		elif tg_api || tg_api; then
+		elif { tg_api || tg_api; } && tg_dc; then
 			if [ "$rr_ep" != "$rr_start" ]; then persist "$rr_ep"; remember_good "$rr_ep"; fi
 			unmark_ru "$rr_ep"
 			log "session $IFACE: re-rolled ($1) -> $rr_ep exits $c, try $n, took $(( $(now) - start ))s"
 			exit_colo=$c
 			return 0
 		else
-			why="exits via $c but api.telegram.org ${tg_api_s:-gave no answer}${tg_api_s:+s}"
+			[ -n "$tg_dc_bad" ] && why="exits via $c but Telegram (${tg_dc_bad# }) does not answer" ||
+				why="exits via $c but api.telegram.org ${tg_api_s:-gave no answer}${tg_api_s:+s}"
 		fi
 		log "session $IFACE: try $n on $rr_ep: $why"
 		n=$((n + 1))
@@ -439,8 +478,22 @@ spare_check() {
 	if [ -z "$c" ]; then repair "no answer from cdn-cgi/trace"; return 0; fi
 	if ru_colo "$c"; then mark_ru "$(endpoint)"; repair "exit via $c"; return 0; fi
 	if ! { tg_api || tg_api; }; then repair "api.telegram.org ${tg_api_s:-no answer}"; return 0; fi
+	if ! tg_dc; then repair "Telegram (${tg_dc_bad# }) does not answer"; return 0; fi
 	[ "$state" = ok ] || log "spare $IFACE ready: $(endpoint) exits $c"
 	set_health "$IFACE" ok "$c"
+}
+
+# ZeroBlock builds the spares into its selectors only on a successful config rebuild; a
+# rebuild while DNS is down fails and leaves them out (2026-12-06 23:52). Reload it then.
+ensure_spares_loaded() {
+	px=$(curl -s -m 3 "http://$CLASH/proxies" 2>/dev/null)
+	case "$px" in *'"proxies"'*) ;; *) return 0 ;; esac   # API down: sing-box is restarting
+	set -- $(spares)
+	case "$px" in *"-vpn-$1\""*) return 0 ;; esac
+	[ $((t - ${last_zb_reload:-0})) -ge $ZB_RELOAD_GAP ] || return 0
+	last_zb_reload=$t
+	log "ZeroBlock has not loaded the spare tunnels, reloading it"
+	[ "$DRY_RUN" = 1 ] || /etc/init.d/zeroblock reload
 }
 
 check_spares() {
@@ -448,6 +501,7 @@ check_spares() {
 	mode=quick
 	if [ "$t" -ge "$next_deep" ]; then
 		mode=deep; next_deep=$((t + SPARE_DEEP_EVERY))
+		ensure_spares_loaded
 		# sing-box restarts (ZeroBlock reloads) put the selectors back on awg10
 		[ "$ACTIVE" = "$PRIMARY" ] || select_tunnel "$ACTIVE" || true
 	fi
@@ -694,6 +748,7 @@ write_status() {
 	speed=${sp:-?} B/s
 	telegram: rtt=${tg_ms}ms base=${tg_base}ms loss=$tg_loss/3 misses=$tg_miss slow_rounds=$tg_slow switches_10min=$tg_switches
 	telegram api: ${tg_api_s}s fails=$tg_api_f
+	telegram dc: ${tg_dc_state:-?} fails=$tg_dc_f
 	exit: colo=${exit_colo:-?} rerolls_10min=$rr_count
 	path: ai_misses=$ai_f last_fix=${last_fix:-none} opera_misses=$op_f opera_via=$op_path opera_restarts=$op_restarts
 	ru_nets: $(awk -v t="$(now)" '$2 > t { printf "%s ", $1 }' "$RU_NETS")
@@ -719,6 +774,7 @@ run() {
 	ai_f=0; last_recover=0; last_fix=""; tg_api_f=0; tg_api_s=0; op_f=0; last_opera=0; op_restarts=0; op_forced=0; op_path=warp
 	exit_colo=""; rr_count=0; rr_win_start=0; rr_capped=0
 	tg_miss=0; tg_slow=0; tg_base=0; tg_loss=0; tg_ms=0; tg_switches=0; tg_win_start=0; tg_capped=0
+	tg_dc_f=0; tg_dc_state=""; last_dc_reroll=0; dc_capped=0
 	t=$(now)
 	next_path=$t; next_opera=$t; next_ai=$t; next_api=$t; next_q=$t; next_speed=$((t + 300)); next_scan=$((t + 60)); last_better=0
 	next_spare=$t; next_deep=$t
@@ -830,6 +886,28 @@ run() {
 					write_status
 					continue
 				fi
+				# Telegram itself, not just its network
+				if tg_dc; then
+					tg_dc_f=0; tg_dc_state=ok; dc_capped=0
+				else
+					tg_dc_f=$((tg_dc_f + 1)); tg_dc_state="no answer from$tg_dc_bad"; next_api=$t
+					if [ $tg_dc_f -ge $TG_DC_FAILS ]; then
+						tg_dc_f=0; next_api=$((t + API_EVERY))
+						why="Telegram (${tg_dc_bad# }) does not answer"
+						if failover "$why"; then
+							reset_counts; dc_capped=0
+						elif [ $((t - last_dc_reroll)) -ge $DC_REROLL_GAP ]; then
+							last_dc_reroll=$t
+							reroll "$why"
+							reset_counts
+						elif [ "$dc_capped" != 1 ]; then
+							dc_capped=1
+							log "telegram: $why on every tunnel, next new session in $(( (DC_REROLL_GAP - t + last_dc_reroll) / 60 )) min"
+						fi
+						write_status
+						continue
+					fi
+				fi
 			fi
 		fi
 
@@ -878,11 +956,14 @@ case "$1" in
 		IFACE=$(cat "$ACTIVE_FILE" 2>/dev/null); IFACE=${IFACE:-$PRIMARY}
 		rr_count=0; rr_win_start=0; c=$(colo); echo "exit now ($IFACE): ${c:-?}"
 		reroll "by hand"; echo "exit now: ${exit_colo:-?}" ;;
+	tgdc) for IFACE in $(tunnels); do
+			tg_dc && echo "$IFACE: Telegram answers" || echo "$IFACE: no answer from$tg_dc_bad"
+		done ;;
 	colo) IFACE=$(cat "$ACTIVE_FILE" 2>/dev/null); IFACE=${IFACE:-$PRIMARY}; colo ;;
 	use) case " $(tunnels) " in *" $2 "*) ;; *) echo "not a tunnel: $2 (tunnels: $(tunnels))"; exit 1 ;; esac
 		select_tunnel "$2" || { echo "ZeroBlock has no route through $2"; exit 1; }
 		echo "$2" > "$ACTIVE_FILE"; log "by hand: traffic moved to $2"
 		/etc/init.d/warp-watchdog restart ;;
 	status) cat "$STATUS" 2>/dev/null || echo "not running"; logread -e warp-watchdog 2>/dev/null | tail -n 10 ;;
-	*) echo "Usage: $0 run|status|scan|colo|reroll|use IFACE"; exit 1 ;;
+	*) echo "Usage: $0 run|status|scan|colo|tgdc|reroll|use IFACE"; exit 1 ;;
 esac
