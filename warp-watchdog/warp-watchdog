@@ -26,10 +26,19 @@
 # own and reaches Opera through WARP (the provider stalls Opera's network): 2 misses ->
 # restart (60 s apart), and if that did not help the other path, direct or WARP.
 #
-# Usage: warp-watchdog run | status | scan | colo | reroll   DRY_RUN=1 logs decisions only.
-# reroll = get a new session (new exit colo) by hand, no reboot.
+#
+# Spare tunnels: the installer can add more WARP interfaces (awg11, awg12, listed in
+# $CONF_DIR/spares) to the ZeroBlock sections that use awg10, behind a selector. Then a
+# dead, Russian-exit or Telegram-broken tunnel is not repaired in place: traffic moves
+# to a spare that passed its own checks (one API call, no reconnect), and the broken one
+# is repaired in the background. Spares are pinged every 15 s and fully checked (exit
+# colo + api.telegram.org) every 60 s; each tunnel sits on its own /24 where possible.
+#
+# Usage: warp-watchdog run | status | scan | colo | reroll | use IFACE   DRY_RUN=1 logs decisions only.
+# reroll = get a new session (new exit colo) by hand, no reboot. use = move traffic to IFACE.
 
-IFACE=awg10
+PRIMARY=awg10                    # ZeroBlock's own WARP tunnel
+IFACE=$PRIMARY                   # the tunnel the helpers below act on
 CONF_DIR=${CONF_DIR:-/etc/warp-watchdog}
 ACCOUNT=$CONF_DIR/account.json
 GOOD=$CONF_DIR/good              # endpoints that worked here, newest first
@@ -39,6 +48,12 @@ BENCH=$STATE/bench               # "ip:port until_epoch"
 RU_NETS=$STATE/ru_nets           # "a.b.c until_epoch": /24s that just exited via a Russian colo
 STATUS=$STATE/status
 BUSY=/tmp/warp-watchdog.busy      # a by-hand reroll is running: the daemon waits
+SPARES_FILE=$CONF_DIR/spares     # spare tunnels made by the installer, e.g. "awg11 awg12"
+ACTIVE_FILE=$STATE/active        # the tunnel ZeroBlock's selectors point at
+CLASH=${CLASH:-127.0.0.1:9090}   # sing-box API (ZeroBlock's), switches the selectors
+SPARE_EVERY=15
+SPARE_DEEP_EVERY=60
+REPAIR_GAP=120                   # a spare whose repair failed is tried again after this
 
 PROBE_IP=${PROBE_IP:-1.1.1.1}
 WAN_IPS="77.88.8.8 5.255.255.242"
@@ -115,8 +130,10 @@ wan_ok() {
 	return 1
 }
 
-# netifd or ZeroBlock just (re)built the interface - leave it alone for a minute
+# netifd or ZeroBlock just (re)built the interface - leave it alone for a minute.
+# Only ZeroBlock rebuilds awg10 on its own; a spare is started by us.
 iface_settling() {
+	[ "$IFACE" = "$PRIMARY" ] || return 1
 	up=$(ubus call network.interface."$IFACE" status 2>/dev/null | jsonfilter -e '@.uptime')
 	[ -z "$up" ] || [ "$up" -lt 60 ]
 }
@@ -205,13 +222,13 @@ reroll() {
 	t=$(now)
 	[ $((t - rr_win_start)) -ge $TG_SWITCH_WINDOW ] && { rr_win_start=$t; rr_count=0; }
 	if [ $rr_count -ge $REROLL_MAX ]; then
-		[ "$rr_capped" = 1 ] || log "session: $rr_count re-rolls in 10 min did not help, pausing"
+		[ "$rr_capped" = 1 ] || log "session $IFACE: $rr_count re-rolls in 10 min did not help, pausing"
 		rr_capped=1
 		return 1
 	fi
 	rr_capped=0
 	rr_count=$((rr_count + 1))
-	wan_ok || { log "session: internet itself is down, not re-rolling"; return 1; }
+	wan_ok || { log "session $IFACE: internet itself is down, not re-rolling"; return 1; }
 	[ "$DRY_RUN" = 1 ] && { log "dry run: would re-roll the session ($1)"; return 0; }
 	rr_cur=$(endpoint); rr_start=$rr_cur; start=$(now); n=1
 	while [ $n -le $REROLL_TRIES ]; do
@@ -222,7 +239,7 @@ reroll() {
 			rr_ep=$(pick "$rr_cur") || rr_ep=$rr_cur
 		fi
 		if ! ip link show "$IFACE" >/dev/null 2>&1 || iface_settling; then
-			log "session: ZeroBlock is rebuilding $IFACE, leaving it alone"
+			log "session $IFACE: ZeroBlock is rebuilding $IFACE, leaving it alone"
 			return 1
 		fi
 		awg set "$IFACE" listen-port $(( RANDOM % 25000 + 30000 )) || return 1
@@ -240,18 +257,18 @@ reroll() {
 		elif tg_api || tg_api; then
 			if [ "$rr_ep" != "$rr_start" ]; then persist "$rr_ep"; remember_good "$rr_ep"; fi
 			unmark_ru "$rr_ep"
-			log "session: re-rolled ($1) -> $rr_ep exits $c, try $n, took $(( $(now) - start ))s"
+			log "session $IFACE: re-rolled ($1) -> $rr_ep exits $c, try $n, took $(( $(now) - start ))s"
 			exit_colo=$c
 			return 0
 		else
 			why="exits via $c but api.telegram.org ${tg_api_s:-gave no answer}${tg_api_s:+s}"
 		fi
-		log "session: try $n on $rr_ep: $why"
+		log "session $IFACE: try $n on $rr_ep: $why"
 		n=$((n + 1))
 	done
 	exit_colo=$c
 	[ "$rr_cur" != "$rr_start" ] && persist "$rr_cur"
-	log "session: no foreign exit with working Telegram after $REROLL_TRIES tries, staying on $rr_cur (${c:-no answer})"
+	log "session $IFACE: no foreign exit with working Telegram after $REROLL_TRIES tries, staying on $rr_cur (${c:-no answer})"
 	return 1
 }
 
@@ -332,14 +349,152 @@ check_path() {
 	ai_f=0
 }
 
+spares() { cat "$SPARES_FILE" 2>/dev/null; }
+tunnels() { echo $PRIMARY $(spares); }
+
+# Endpoints of the tunnels other than $IFACE
+others() {
+	for o in $(tunnels); do
+		[ "$o" = "$IFACE" ] && continue
+		awg show "$o" endpoints 2>/dev/null | awk '{print $2; exit}'
+	done
+}
+
+# For every selector that has a member on awg10: "selector member-for-$WANT now"
+# (member "-" when ZeroBlock gave that selector no route through $WANT)
+SEL_UC='
+let d = json(fs.readfile("/dev/stdin") || "{}") || {};
+let want = getenv("WANT"), prim = getenv("PRIM");
+for (let name, p in d.proxies || {}) {
+	if (p.type != "Selector") continue;
+	let all = p.all || [];
+	if (!length(filter(all, x => match(x, regexp("-vpn-" + prim + "(-[0-9]+)?$"))))) continue;
+	let m = filter(all, x => match(x, regexp("-vpn-" + want + "(-[0-9]+)?$")));
+	print(name, " ", length(m) ? m[0] : "-", " ", p.now || "-", "\n");
+}'
+
+# Points ZeroBlock's selectors at tunnel $1 (instant: existing connections are cut, the
+# sections have interrupt_exist_connections). 1 = no selector can route through it.
+select_tunnel() {
+	sel=$(curl -s -m 3 "http://$CLASH/proxies" 2>/dev/null | WANT=$1 PRIM=$PRIMARY ucode -l fs -e "$SEL_UC" 2>/dev/null)
+	[ -n "$sel" ] || return 1
+	src=0
+	while read -r s_sel s_mem s_now; do
+		[ "$s_mem" = - ] && { src=1; continue; }
+		[ "$s_mem" = "$s_now" ] && continue
+		[ "$DRY_RUN" = 1 ] && { log "dry run: would point $s_sel at $s_mem"; continue; }
+		c=$(curl -s -m 3 -o /dev/null -w '%{http_code}' -X PUT -d "{\"name\":\"$s_mem\"}" \
+			"http://$CLASH/proxies/$s_sel" 2>/dev/null)
+		[ "$c" = 204 ] || src=1
+	done <<-EOF
+	$sel
+	EOF
+	return $src
+}
+
+# "ok|bad|new epoch reason" per tunnel, written by its checks and repairs
+health() { cat "$STATE/health.$1" 2>/dev/null || echo "new 0"; }
+set_health() { t_=$1; shift; echo "$1 $(now) $2" > "$STATE/health.$t_"; }
+
+# One background job (check or repair) per tunnel at a time
+job_running() { [ -f "$STATE/job.$1" ] && kill -0 "$(cat "$STATE/job.$1")" 2>/dev/null; }
+bg_job() {
+	j_=$1; shift
+	job_running "$j_" && return 0
+	( IFACE=$j_; "$@" ) </dev/null &
+	echo $! > "$STATE/job.$j_"
+}
+
+# Repairs $IFACE in place (new session, then other endpoints), off the live path
+repair() {
+	set_health "$IFACE" bad "$1"
+	[ "$DRY_RUN" = 1 ] && { log "dry run: would repair $IFACE ($1)"; return 0; }
+	rr_count=0; rr_win_start=$(now)
+	if reroll "repair: $1"; then
+		set_health "$IFACE" ok "$exit_colo"
+	else
+		set_health "$IFACE" bad "$1; repair failed"
+	fi
+}
+
+# A tunnel that is not carrying traffic: is it ready to take over? $1 = deep: also
+# the exit colo and api.telegram.org, not just a ping.
+spare_check() {
+	h=$(health "$IFACE"); state=${h%% *}; at=${h#* }; at=${at%% *}
+	if [ "$state" = bad ]; then
+		[ $(( $(now) - at )) -ge $REPAIR_GAP ] || return 0
+	fi
+	if ! ip link show "$IFACE" >/dev/null 2>&1 || ! ifstatus "$IFACE" 2>/dev/null | grep -q '"up": true'; then
+		set_health "$IFACE" bad "interface down"
+		# awg10 is ZeroBlock's to bring back
+		[ "$IFACE" = "$PRIMARY" ] || [ "$DRY_RUN" = 1 ] || ifup "$IFACE"
+		return 0
+	fi
+	iface_settling && return 0
+	if [ "$state" = bad ]; then repair "$(echo "$h" | cut -d' ' -f3-)"; return 0; fi
+	if ! { ping_tun || ping_tun || { sleep 2; ping_tun; }; }; then repair "no ping"; return 0; fi
+	[ "$1" = deep ] || [ "$state" != ok ] || return 0
+	c=$(colo)
+	[ -n "$c" ] || c=$(colo)
+	if [ -z "$c" ]; then repair "no answer from cdn-cgi/trace"; return 0; fi
+	if ru_colo "$c"; then mark_ru "$(endpoint)"; repair "exit via $c"; return 0; fi
+	if ! { tg_api || tg_api; }; then repair "api.telegram.org ${tg_api_s:-no answer}"; return 0; fi
+	[ "$state" = ok ] || log "spare $IFACE ready: $(endpoint) exits $c"
+	set_health "$IFACE" ok "$c"
+}
+
+check_spares() {
+	[ -n "$(spares)" ] || return 0
+	mode=quick
+	if [ "$t" -ge "$next_deep" ]; then
+		mode=deep; next_deep=$((t + SPARE_DEEP_EVERY))
+		# sing-box restarts (ZeroBlock reloads) put the selectors back on awg10
+		[ "$ACTIVE" = "$PRIMARY" ] || select_tunnel "$ACTIVE" || true
+	fi
+	for o in $(tunnels); do
+		[ "$o" = "$ACTIVE" ] && continue
+		bg_job "$o" spare_check $mode
+	done
+}
+
+# Moves traffic off the active tunnel to a spare that passed its checks; the one left
+# behind is repaired in the background. 1 = no spare ready (caller repairs in place).
+failover() {
+	[ -n "$(spares)" ] || return 1
+	from=$ACTIVE
+	for o in $(tunnels); do
+		[ "$o" = "$from" ] && continue
+		job_running "$o" && continue
+		h=$(health "$o"); [ "${h%% *}" = ok ] || continue
+		IFACE=$o
+		if ping_tun || ping_tun; then
+			if select_tunnel "$o"; then
+				ACTIVE=$o; echo "$o" > "$ACTIVE_FILE"
+				log "failover: $from -> $o ($(endpoint), exits $(echo "$h" | cut -d' ' -f3)) because $from: $1"
+				exit_colo=""
+				IFACE=$from; set_health "$from" bad "$1"
+				bg_job "$from" repair "$1"
+				IFACE=$ACTIVE
+				return 0
+			fi
+			log "failover: $o is ready, but ZeroBlock has no route through it (extra VPN interfaces not set?)"
+			IFACE=$from
+			return 1
+		fi
+		set_health "$o" bad "no ping"
+	done
+	IFACE=$from
+	return 1
+}
+
 benched() {
 	awk -v e="$1" -v t="$(now)" '$1 == e && $2 > t { f = 1 } END { exit !f }' "$BENCH"
 }
 
 bench() {
-	awk -v e="$1" -v t="$(now)" '$1 != e && $2 > t' "$BENCH" > "$BENCH.tmp"
-	echo "$1 $(( $(now) + BENCH_SECS ))" >> "$BENCH.tmp"
-	mv "$BENCH.tmp" "$BENCH"
+	awk -v e="$1" -v t="$(now)" '$1 != e && $2 > t' "$BENCH" > "$BENCH.$IFACE.tmp"
+	echo "$1 $(( $(now) + BENCH_SECS ))" >> "$BENCH.$IFACE.tmp"
+	mv "$BENCH.$IFACE.tmp" "$BENCH"
 }
 
 ru_net() {
@@ -348,19 +503,19 @@ ru_net() {
 
 mark_ru() {
 	n=$(net24 "$1")
-	awk -v n="$n" -v t="$(now)" '$1 != n && $2 > t' "$RU_NETS" > "$RU_NETS.tmp"
-	echo "$n $(( $(now) + RU_NET_SECS ))" >> "$RU_NETS.tmp"
-	mv "$RU_NETS.tmp" "$RU_NETS"
+	awk -v n="$n" -v t="$(now)" '$1 != n && $2 > t' "$RU_NETS" > "$RU_NETS.$IFACE.tmp"
+	echo "$n $(( $(now) + RU_NET_SECS ))" >> "$RU_NETS.$IFACE.tmp"
+	mv "$RU_NETS.$IFACE.tmp" "$RU_NETS"
 }
 
 unmark_ru() {
-	awk -v n="$(net24 "$1")" '$1 != n' "$RU_NETS" > "$RU_NETS.tmp"
-	mv "$RU_NETS.tmp" "$RU_NETS"
+	awk -v n="$(net24 "$1")" '$1 != n' "$RU_NETS" > "$RU_NETS.$IFACE.tmp"
+	mv "$RU_NETS.$IFACE.tmp" "$RU_NETS"
 }
 
 remember_good() {
-	{ echo "$1"; grep -vxF "$1" "$GOOD"; } | head -n 20 > "$GOOD.tmp"
-	mv "$GOOD.tmp" "$GOOD"
+	{ echo "$1"; grep -vxF "$1" "$GOOD"; } | head -n 20 > "$GOOD.$IFACE.tmp"
+	mv "$GOOD.$IFACE.tmp" "$GOOD"
 }
 
 seed() {
@@ -379,11 +534,17 @@ seed() {
 pick() {
 	cur=$1
 	cur_net=$(net24 "$cur")
+	# endpoints of the other tunnels: never the same one, and their /24s only as a last resort
+	taken=" $(others | tr '\n' ' ')"
+	taken_nets=" $(for o in $taken; do net24 "$o"; done | tr '\n' ' ')"
 	for pass in abroad other same; do
 		for e in $(cat "$GOOD" "$CANDS"; seed); do
 			[ "$e" = "$cur" ] && continue
+			case "$taken" in *" $e "*) continue ;; esac
 			if [ "$pass" != same ]; then
-				[ "$(net24 "$e")" = "$cur_net" ] && continue
+				n=$(net24 "$e")
+				[ "$n" = "$cur_net" ] && continue
+				case "$taken_nets" in *" $n "*) continue ;; esac
 			fi
 			if [ "$pass" = abroad ]; then
 				ru_net "$e" && continue
@@ -408,13 +569,13 @@ apply() {
 	psk=$(awg show "$IFACE" preshared-keys | awk '{print $2; exit}')
 	pskarg=""
 	if [ -n "$psk" ] && [ "$psk" != "(none)" ]; then
-		(umask 077; echo "$psk" > "$STATE/psk")
-		pskarg="preshared-key $STATE/psk"
+		(umask 077; echo "$psk" > "$STATE/psk.$IFACE")
+		pskarg="preshared-key $STATE/psk.$IFACE"
 	fi
 	awg set "$IFACE" peer "$pub" remove
 	awg set "$IFACE" peer "$pub" endpoint "$ep" allowed-ips "${ips:-0.0.0.0/0,::/0}" \
 		persistent-keepalive "$ka" $pskarg
-	rm -f "$STATE/psk"
+	rm -f "$STATE/psk.$IFACE"
 }
 
 # New handshake after $2 and a ping through the tunnel
@@ -431,11 +592,15 @@ verify() {
 	return 1
 }
 
+# Background repairs of other tunnels commit too: one uci writer at a time
 persist() {
 	[ "$DRY_RUN" = 1 ] && return 0
-	uci set network.@amneziawg_"$IFACE"[0].endpoint_host="${1%:*}"
-	uci set network.@amneziawg_"$IFACE"[0].endpoint_port="${1##*:}"
-	uci commit network
+	(
+		flock 8
+		uci set network.@amneziawg_"$IFACE"[0].endpoint_host="${1%:*}"
+		uci set network.@amneziawg_"$IFACE"[0].endpoint_port="${1##*:}"
+		uci commit network
+	) 8>"$STATE/uci.lock"
 }
 
 switch_dead() {
@@ -535,7 +700,16 @@ write_status() {
 	candidates=$(wc -l < "$CANDS") good=$(wc -l < "$GOOD") benched=$(awk -v t="$(now)" '$2 > t' "$BENCH" | wc -l)
 	updated=$(date '+%F %T')
 	EOF
+	[ -n "$(spares)" ] || return 0
+	for o in $(tunnels); do
+		h=$(health "$o")
+		printf '%s%s: %s %s%s\n' "$o" "$([ "$o" = "$ACTIVE" ] && echo ' (active)')" \
+			"$(awg show "$o" endpoints 2>/dev/null | awk '{print $2; exit}')" "$(echo "$h" | cut -d' ' -f1,3-)" \
+			"$(job_running "$o" && echo ', checking')"
+	done >> "$STATUS"
 }
+
+reset_counts() { fails=0; slow=0; base=0; tg_miss=0; tg_slow=0; tg_base=0; tg_api_f=0; }
 
 run() {
 	log "started (dry_run=$DRY_RUN)"
@@ -547,6 +721,14 @@ run() {
 	tg_miss=0; tg_slow=0; tg_base=0; tg_loss=0; tg_ms=0; tg_switches=0; tg_win_start=0; tg_capped=0
 	t=$(now)
 	next_path=$t; next_opera=$t; next_ai=$t; next_api=$t; next_q=$t; next_speed=$((t + 300)); next_scan=$((t + 60)); last_better=0
+	next_spare=$t; next_deep=$t
+	rm -f "$STATE"/health.* "$STATE"/job.*
+	# a restart keeps the tunnel that was carrying traffic, if it is still a tunnel of ours
+	ACTIVE=$(cat "$ACTIVE_FILE" 2>/dev/null)
+	case " $(tunnels) " in *" $ACTIVE "*) ;; *) ACTIVE=$PRIMARY ;; esac
+	[ -n "$(spares)" ] && log "tunnels: $(tunnels), active $ACTIVE"
+	if [ "$ACTIVE" != "$PRIMARY" ] && ! select_tunnel "$ACTIVE"; then ACTIVE=$PRIMARY; fi
+	echo "$ACTIVE" > "$ACTIVE_FILE"
 	while true; do
 		# after a miss, re-check every 3 s so a dead tunnel is confirmed quickly
 		if [ $fails -gt 0 ] || [ $tg_miss -gt 0 ]; then sleep 3; else sleep $TICK; fi
@@ -555,11 +737,22 @@ run() {
 			next_scan=$((t + SCAN_EVERY))
 			scan &
 		fi
+		IFACE=$ACTIVE
+		if [ "$t" -ge "$next_spare" ]; then
+			next_spare=$((t + SPARE_EVERY))
+			check_spares
+		fi
 		if [ -f "$BUSY" ] && [ $(( t - $(date -r "$BUSY" +%s) )) -lt 180 ]; then
 			fails=0; tg_miss=0
 			continue
 		fi
-		if ! ip link show "$IFACE" >/dev/null 2>&1 || iface_settling; then
+		if ! ip link show "$IFACE" >/dev/null 2>&1; then
+			# ZeroBlock is rebuilding awg10 (or a spare went away): carry on through a spare
+			failover "interface gone" && reset_counts
+			fails=0
+			continue
+		fi
+		if iface_settling; then
 			fails=0
 			continue
 		fi
@@ -573,8 +766,9 @@ run() {
 
 		if [ $fails -ge $DEAD_FAILS ]; then
 			if wan_ok; then
-				switch_dead "no answer for $(( $(now) - first_miss ))s"
-				base=0; slow=0
+				why="no answer for $(( $(now) - first_miss ))s"
+				failover "$why" || switch_dead "$why"
+				reset_counts
 			else
 				log "internet itself is down, not switching"
 			fi
@@ -605,7 +799,7 @@ run() {
 
 		if tg_ping; then tg_miss=0; else tg_miss=$((tg_miss + 1)); fi
 		if [ $tg_miss -ge $TG_MISSES ]; then
-			tg_switch "no ping for $tg_miss checks"
+			if failover "telegram: no ping for $tg_miss checks"; then reset_counts; else tg_switch "no ping for $tg_miss checks"; fi
 			write_status
 			continue
 		fi
@@ -619,8 +813,9 @@ run() {
 			fi
 			if [ $tg_api_f -ge $TG_API_FAILS ]; then
 				tg_api_f=0; next_api=$((t + API_EVERY))
-				reroll "api.telegram.org broken or slow (${tg_api_s}s)"
-				tg_miss=0; tg_slow=0; tg_base=0; base=0; slow=0
+				why="api.telegram.org broken or slow (${tg_api_s}s)"
+				failover "$why" || reroll "$why"
+				reset_counts
 				write_status
 				continue
 			fi
@@ -630,8 +825,8 @@ run() {
 				[ -n "$c" ] && exit_colo=$c
 				if [ -n "$c" ] && ru_colo "$c"; then
 					mark_ru "$(endpoint)"
-					reroll "exit via $c"
-					tg_base=0; base=0
+					failover "exit via $c" || reroll "exit via $c"
+					reset_counts
 					write_status
 					continue
 				fi
@@ -655,6 +850,7 @@ run() {
 				tg_slow=0
 			fi
 			if [ $tg_slow -ge $TG_SLOW_ROUNDS ]; then
+				failover "telegram slow (loss $tg_loss/3, ${tg_ms}ms vs usual ${tg_base}ms)" && { reset_counts; write_status; continue; }
 				tg_switch "slow (loss $tg_loss/3, ${tg_ms}ms vs usual ${tg_base}ms)" && { write_status; continue; }
 			fi
 			if [ "$t" -ge "$next_ai" ]; then
@@ -679,9 +875,14 @@ case "$1" in
 	run) run ;;
 	scan) scan; cat "$CANDS" ;;
 	reroll) touch "$BUSY"; trap 'rm -f "$BUSY"' EXIT
-		rr_count=0; rr_win_start=0; c=$(colo); echo "exit now: ${c:-?}"
+		IFACE=$(cat "$ACTIVE_FILE" 2>/dev/null); IFACE=${IFACE:-$PRIMARY}
+		rr_count=0; rr_win_start=0; c=$(colo); echo "exit now ($IFACE): ${c:-?}"
 		reroll "by hand"; echo "exit now: ${exit_colo:-?}" ;;
-	colo) colo ;;
+	colo) IFACE=$(cat "$ACTIVE_FILE" 2>/dev/null); IFACE=${IFACE:-$PRIMARY}; colo ;;
+	use) case " $(tunnels) " in *" $2 "*) ;; *) echo "not a tunnel: $2 (tunnels: $(tunnels))"; exit 1 ;; esac
+		select_tunnel "$2" || { echo "ZeroBlock has no route through $2"; exit 1; }
+		echo "$2" > "$ACTIVE_FILE"; log "by hand: traffic moved to $2"
+		/etc/init.d/warp-watchdog restart ;;
 	status) cat "$STATUS" 2>/dev/null || echo "not running"; logread -e warp-watchdog 2>/dev/null | tail -n 10 ;;
-	*) echo "Usage: $0 run|status|scan|colo|reroll"; exit 1 ;;
+	*) echo "Usage: $0 run|status|scan|colo|reroll|use IFACE"; exit 1 ;;
 esac
