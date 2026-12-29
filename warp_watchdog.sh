@@ -41,11 +41,8 @@ CONF=/etc/warp-watchdog
 
 net24() { echo "${1%:*}" | cut -d. -f1-3; }
 
-setup_spares() {
-	if ! uci -q get network.awg10 >/dev/null; then
-		echo "✗ No awg10 tunnel yet: spare tunnels skipped (run this again once WARP works)"
-		return 1
-	fi
+# sets $acct to a WARP account file of our own, registering one if there is none yet
+warp_account() {
 	mkdir -p "$CONF"
 	acct=$CONF/spare.json
 	if [ ! -s "$acct" ]; then
@@ -59,6 +56,89 @@ setup_spares() {
 		[ -s "$acct" ] || rrws register -a "$acct" >/dev/null 2>&1 ||
 			rrws register -x http://127.0.0.2:19999 -a "$acct" >/dev/null 2>&1
 	fi
+	[ -s "$acct" ]
+}
+
+# geohide.ru took its domain list down (404 since 2026-12-29). Without a cached copy ZeroBlock
+# cannot build its config at all, so nothing goes through it: switch that section off.
+drop_dead_list() {
+	uci -q get zeroblock.GEOHIDE_DNS.user_lists | grep -q 'geohide\.ru/ru/domains\.txt' || return 0
+	uci set zeroblock.GEOHIDE_DNS.enabled=0
+	uci set zeroblock.GEOHIDE_DNS.enable_user_lists=0
+	uci -q delete zeroblock.GEOHIDE_DNS.user_lists
+	uci commit zeroblock
+	ZB_RESTART=1
+	echo "✓ GEOHIDE_DNS switched off: its list no longer exists and kept ZeroBlock from starting"
+}
+
+# awg10 had a handshake within the last 3 minutes
+awg10_ok() {
+	hs=$(awg show awg10 latest-handshakes 2>/dev/null | awk '{print $2; exit}')
+	[ "${hs:-0}" -gt 0 ] && [ $(($(date +%s) - hs)) -lt 180 ]
+}
+
+# waits up to $1 seconds for awg10 to connect
+wait_awg10() {
+	n=0
+	while [ $n -lt "$1" ]; do
+		awg10_ok && return 0
+		sleep 2; n=$((n + 2))
+	done
+	return 1
+}
+
+# The I1 packet (what the start of a tunnel is disguised as) that ZeroBlock picks can be one
+# the provider drops: then no WARP address answers at all. Let rrws generate packets until
+# one gets through, and use that one in every WARP tunnel.
+repair_warp() {
+	uci -q get network.awg10 >/dev/null || return 0
+	wait_awg10 20 && { echo "✓ WARP (awg10) works"; return 0; }
+	echo "→ WARP does not connect: looking for a disguise packet that gets through..."
+	warp_account || { echo "✗ Could not register a WARP account: WARP not repaired"; return 1; }
+	# ZeroBlock changes awg10 on its own while it is down: keep it out of the way
+	/etc/init.d/zeroblock stop >/dev/null 2>&1
+	ZB_RESTART=1
+	tmp=$(mktemp -d /tmp/wwd-i1.XXXXXX)
+	fixed=1
+	for try in 1 2 3 4; do
+		rm -f "$tmp/conf"
+		rrws scan -a "$acct" -p awg -gen-i1 quic \
+			-jc "$(uci -q get network.awg10.awg_jc || echo 120)" \
+			-jmin "$(uci -q get network.awg10.awg_jmin || echo 23)" \
+			-jmax "$(uci -q get network.awg10.awg_jmax || echo 911)" \
+			-target 162.159.192.6,8.47.69.102,188.114.97.10,8.6.112.87 -port 2408 \
+			-tun-ping -no-report -conf "$tmp/conf" >/dev/null 2>&1
+		i1=$(sed -n 's/^I1 *= *//p' "$tmp/conf" 2>/dev/null)
+		ep=$(sed -n 's/^Endpoint *= *//p' "$tmp/conf" 2>/dev/null)
+		if [ -z "$i1" ] || [ -z "$ep" ]; then
+			echo "  try $try/4: nothing got through"
+			continue
+		fi
+		for i in awg10 $SPARES; do
+			uci -q get network.$i >/dev/null && uci set network.$i.awg_i1="$i1"
+		done
+		uci set network.@amneziawg_awg10[0].endpoint_host="${ep%:*}"
+		uci set network.@amneziawg_awg10[0].endpoint_port="${ep##*:}"
+		uci commit network
+		ifdown awg10; sleep 1; ifup awg10
+		if wait_awg10 24; then
+			echo "✓ WARP connected ($ep)"
+			fixed=0
+			break
+		fi
+		echo "  try $try/4: awg10 did not connect via $ep"
+	done
+	rm -rf "$tmp"
+	[ $fixed = 0 ] || echo "✗ WARP still does not connect: the watchdog keeps trying"
+	return $fixed
+}
+
+setup_spares() {
+	if ! uci -q get network.awg10 >/dev/null; then
+		echo "✗ No awg10 tunnel yet: spare tunnels skipped (run this again once WARP works)"
+		return 1
+	fi
+	warp_account
 	key=$(jsonfilter -i "$acct" -e '@.private_key' 2>/dev/null)
 	peer=$(jsonfilter -i "$acct" -e '@.peer_public_key' 2>/dev/null)
 	addr=$(jsonfilter -i "$acct" -e '@.ipv4' 2>/dev/null)
@@ -160,6 +240,15 @@ setup_spares() {
 		echo "✗ ZeroBlock has not loaded the spare tunnels yet: the watchdog will reload it"
 	fi
 }
+
+/etc/init.d/warp-watchdog stop >/dev/null 2>&1
+ZB_RESTART=0
+drop_dead_list
+repair_warp
+if [ "$ZB_RESTART" = 1 ]; then
+	/etc/init.d/zeroblock restart >/dev/null 2>&1
+	sleep 5
+fi
 
 if [ "$1" = nospares ] || [ "$2" = nospares ]; then
 	rm -f "$CONF/spares"
