@@ -388,6 +388,9 @@ check_path() {
 	ai_f=0
 }
 
+# ZeroBlock 0.8.6 put a password on that API; older versions have none and ignore the header
+clash() { curl -s -m 3 -H "Authorization: Bearer $(uci -q get zeroblock.engine.yacd_secret_key)" "$@"; }
+
 spares() { cat "$SPARES_FILE" 2>/dev/null; }
 tunnels() { echo $PRIMARY $(spares); }
 
@@ -415,14 +418,14 @@ for (let name, p in d.proxies || {}) {
 # Points ZeroBlock's selectors at tunnel $1 (instant: existing connections are cut, the
 # sections have interrupt_exist_connections). 1 = no selector can route through it.
 select_tunnel() {
-	sel=$(curl -s -m 3 "http://$CLASH/proxies" 2>/dev/null | WANT=$1 PRIM=$PRIMARY ucode -l fs -e "$SEL_UC" 2>/dev/null)
+	sel=$(clash "http://$CLASH/proxies" 2>/dev/null | WANT=$1 PRIM=$PRIMARY ucode -l fs -e "$SEL_UC" 2>/dev/null)
 	[ -n "$sel" ] || return 1
 	src=0
 	while read -r s_sel s_mem s_now; do
 		[ "$s_mem" = - ] && { src=1; continue; }
 		[ "$s_mem" = "$s_now" ] && continue
 		[ "$DRY_RUN" = 1 ] && { log "dry run: would point $s_sel at $s_mem"; continue; }
-		c=$(curl -s -m 3 -o /dev/null -w '%{http_code}' -X PUT -d "{\"name\":\"$s_mem\"}" \
+		c=$(clash -o /dev/null -w '%{http_code}' -X PUT -d "{\"name\":\"$s_mem\"}" \
 			"http://$CLASH/proxies/$s_sel" 2>/dev/null)
 		[ "$c" = 204 ] || src=1
 	done <<-EOF
@@ -486,7 +489,7 @@ spare_check() {
 # ZeroBlock builds the spares into its selectors only on a successful config rebuild; a
 # rebuild while DNS is down fails and leaves them out (2026-12-06 23:52). Reload it then.
 ensure_spares_loaded() {
-	px=$(curl -s -m 3 "http://$CLASH/proxies" 2>/dev/null)
+	px=$(clash "http://$CLASH/proxies" 2>/dev/null)
 	case "$px" in *'"proxies"'*) ;; *) return 0 ;; esac   # API down: sing-box is restarting
 	set -- $(spares)
 	case "$px" in *"-vpn-$1\""*) return 0 ;; esac

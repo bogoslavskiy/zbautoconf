@@ -133,6 +133,12 @@ repair_warp() {
 	return $fixed
 }
 
+# ZeroBlock's selectors have tunnel $1 (0.8.6 put a password on its API; older ones ignore it)
+spares_loaded() {
+	curl -s -m 3 -H "Authorization: Bearer $(uci -q get zeroblock.engine.yacd_secret_key)" \
+		http://127.0.0.1:9090/proxies 2>/dev/null | grep -q -- "-vpn-$1\""
+}
+
 setup_spares() {
 	if ! uci -q get network.awg10 >/dev/null; then
 		echo "✗ No awg10 tunnel yet: spare tunnels skipped (run this again once WARP works)"
@@ -229,12 +235,12 @@ setup_spares() {
 		echo -n "→ Waiting for ZeroBlock to load the spare tunnels"
 		for i in $(seq 1 24); do
 			sleep 5; echo -n "."
-			curl -s -m 3 http://127.0.0.1:9090/proxies 2>/dev/null | grep -q -- "-vpn-$first\"" && break 2
+			spares_loaded "$first" && break 2
 		done
 		echo ""
 	done
 	echo ""
-	if curl -s -m 3 http://127.0.0.1:9090/proxies 2>/dev/null | grep -q -- "-vpn-$first\""; then
+	if spares_loaded "$first"; then
 		echo "✓ Spare WARP tunnels: $SPARES (loaded in ZeroBlock)"
 	else
 		echo "✗ ZeroBlock has not loaded the spare tunnels yet: the watchdog will reload it"
