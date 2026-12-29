@@ -8,7 +8,7 @@
 # 
 # ============================================
 
-VER="v0.1.10.50-wd2"
+VER="v0.1.10.50-wd3"
 
 if [ -t 1 ]; then
     IS_TTY=1
@@ -20,6 +20,8 @@ LOG_DIR="/root/zeroblock_autosetup"
 LOG_FILE="$LOG_DIR/install.log"
 mkdir -p "$LOG_DIR"
 rm "$LOG_FILE"
+# Закрытый терминал не должен обрывать установку на полпути
+trap '' HUP
 exec > >(tee -a "$LOG_FILE") 2>&1
 
 BACKUP_DIR="/root/zeroblock_autosetup/sysbackup"
@@ -183,13 +185,85 @@ install_warp_watchdog() {
     echo ""
 }
 
-install_malwdns() {
-	sh <(wget -qO- https://raw.githubusercontent.com/bogoslavskiy/zbautoconf/refs/heads/main/malw_parser.sh) noclear
-	echo ""
+# Дополнительные DNS-секции больше не ставим (в оригинале их тоже нет): убираем то,
+# что оставили прежние версии этого скрипта
+remove_malwdns() {
+	[ -d /root/malw_parser ] || return 0
+	sed -i '\#/root/malw_parser/malw_parser.sh#d' /etc/crontabs/root 2>/dev/null
+	rm -rf /root/malw_parser
+	/etc/init.d/cron restart >/dev/null 2>&1
+	echo "✓ Парсер dns.malw.link удалён (больше не нужен)"
+}
+
+# ZeroBlock собран только под эти прошивки и процессор: проверяем до любых изменений
+check_router() {
+	. /etc/openwrt_release 2>/dev/null
+	case "$DISTRIB_RELEASE" in 24.10*|25.12*) ver_ok=1 ;; *) ver_ok=0 ;; esac
+	if [ "$ver_ok" = 1 ] && [ "$DISTRIB_ARCH" = aarch64_cortex-a53 ]; then return 0; fi
+	echo -e "${RED_BRIGHT}✗ Этот роутер не подходит: $DISTRIB_ID $DISTRIB_RELEASE, $DISTRIB_ARCH${CLR_OFF}"
+	echo "  Нужна прошивка RouteRich/OpenWrt 24.10 или 25.12 и процессор aarch64_cortex-a53."
+	echo "  Ничего не изменено."
+	exit 1
+}
+
+pkg_installed() {
+	if [ "$MOD" = apk ]; then apk info -e "$1" >/dev/null 2>&1
+	else opkg list-installed "$1" 2>/dev/null | grep -q "^$1 "; fi
+}
+
+pkg_available() {
+	if [ "$MOD" = apk ]; then [ -n "$(apk search -x "$1" 2>/dev/null)" ]
+	else opkg list "$1" 2>/dev/null | grep -q "^$1 "; fi
+}
+
+# В стандартном репозитории прошивки 24.10 нет сканера WARP: берём пакет $1 из нового
+# репозитория RouteRich, сверяя контрольную сумму
+install_from_routerich() {
+	[ "$MOD" = ipk ] || return 1
+	repo=https://packages.routerich.ru/24.10/mediatek/filogic/routerich
+	wget -qO /tmp/rr_packages "$repo/Packages" || return 1
+	set -- "$1" $(awk -v p="$1" '
+		/^Package: /{ on = ($2 == p) }
+		on && /^Filename: /{ f = $2 }
+		on && /^SHA256sum: /{ h = $2 }
+		END { print f, h }' /tmp/rr_packages)
+	rm -f /tmp/rr_packages
+	[ -n "$3" ] || return 1
+	wget -qO "/tmp/$1.ipk" "$repo/$2" && echo "$3  /tmp/$1.ipk" | sha256sum -c >/dev/null 2>&1 &&
+		opkg install "/tmp/$1.ipk" > /tmp/prereq.log 2>&1
+	rc=$?
+	rm -f "/tmp/$1.ipk"
+	return $rc
 }
 
 install_prereq(){
-	$opkg $install wget-ssl luci-app-rrws luci-app-zapret2 opera-proxy > /dev/null 2>&1
+	echo "→ Установка вспомогательных пакетов..."
+	pkgs="wget-ssl luci-app-rrws luci-app-zapret2 opera-proxy"
+	command -v awg >/dev/null 2>&1 || pkgs="$pkgs kmod-amneziawg amneziawg-tools luci-app-amneziawg"
+	for p in $pkgs; do
+		pkg_installed "$p" && continue
+		$opkg $install "$p" > /tmp/prereq.log 2>&1
+		pkg_installed "$p" || install_from_routerich "$p"
+		if pkg_installed "$p"; then
+			echo "  ✓ $p"
+		else
+			echo -e "  ${RED_BRIGHT}✗ $p не установлен:${CLR_OFF} $(tail -n 1 /tmp/prereq.log)"
+		fi
+	done
+	# Модуль AmneziaWG 1.0.2025* роняет роутер вместе с watchdog; новый заработает после
+	# перезагрузки в конце установки
+	if [ "$MOD" = ipk ] && opkg list-installed kmod-amneziawg | grep -q '1\.0\.2025'; then
+		opkg upgrade kmod-amneziawg > /tmp/prereq.log 2>&1
+		echo "  → Модуль AmneziaWG: $(opkg list-installed kmod-amneziawg)"
+	fi
+}
+
+# WAN-интерфейс; если он называется не wan, берём тот, через который идёт интернет
+find_wan() {
+	w=$(ubus call network.interface.wan status 2>/dev/null | jsonfilter -e '@.l3_device' 2>/dev/null)
+	[ -n "$w" ] || w=$(ip -4 route show default 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -n1)
+	[ -n "$w" ] || w=$(uci -q get network.wan.device || uci -q get network.wan.ifname)
+	echo "$w"
 }
 
 install_zb_newest() {
@@ -420,6 +494,10 @@ stop_and_rplce_config_zeroblock() {
 	chmod 600 /etc/config/zeroblock
 	sed -i -e "s/__FPTN_SECRET__/$(random_hex)/" -e "s/__YACD_SECRET__/$(random_hex)/" /etc/config/zeroblock
 
+	# до первого запуска: в файле указан pppoe-wan, а у роутера может быть другой
+	WAN_IF=$(find_wan)
+	[ -n "$WAN_IF" ] && uci set zeroblock.RUSSIA.interface="$WAN_IF" && uci commit zeroblock
+
 	echo -e "✓ Конфиг zeroblock заменён"
 	echo -e "✓ zeroblock запущен"
 	return 0
@@ -526,7 +604,7 @@ draw_main_menu() {
 	echo -e ""
 	echo -e -n "${CYAN}Введите номер пункта меню: ${CLR_OFF}"
 
-	read input
+	read input || exit 1
 	case "$input" in
 		1)  echo -e ""
 			echo -e "${GREEN}→ Запуск установки и настройки...${CLR_OFF}"
@@ -564,7 +642,7 @@ draw_restore_menu() {
 			printf "%b0%b — Возврат\n" "${GREEN}" "${CLR_OFF}"
 			printf "%b\n" ""
 			printf "%bВведите номер пункта меню: %b" "${CYAN}" "${CLR_OFF}"
-			read choice
+			read choice || exit 1
 			[ "$choice" = "0" ] && draw_main_menu
 			continue
 		fi
@@ -586,13 +664,13 @@ draw_restore_menu() {
 		printf "%b\n" "${YELLOW}(Последний вверху)${CLR_OFF}"
 		printf "%b\n" ""
 		printf "%bВведите номер пункта меню: %b" "${CYAN}" "${CLR_OFF}"
-		read choice
+		read choice || exit 1
 
 		[ "$choice" = "0" ] && draw_main_menu && return
 
 		if [ "$choice" = "1111" ]; then
 			printf "%b" "${RED_BRIGHT}ВЫ УВЕРЕНЫ? (y/n): ${CLR_OFF}"
-			read absolutly
+			read absolutly || exit 1
 			if [ "$absolutly" != "y" ]; then
 				draw_restore_menu
 			fi
@@ -637,7 +715,7 @@ draw_restore_menu() {
 			NAME=$(basename "$SELECTED" .tar.gz)
 			printf "%b\n"
 			printf "%bВосстановить из бэкапа %s? (y/n): %b" "${YELLOW}" "$NAME" "${CLR_OFF}"
-			read confirm
+			read confirm || exit 1
 			if [ "$confirm" = "y" ] || [ "$confirm" = "Y" ]; then
 				printf "%b\n→ Восстановление...%b\n" "${CYAN}" "${CLR_OFF}"
 				sysupgrade -r "$SELECTED"
@@ -649,7 +727,7 @@ draw_restore_menu() {
 					printf "%b✗ Ошибка восстановления%b\n" "${RED_BRIGHT}" "${CLR_OFF}"
 				fi
 				printf "%b\nПерезагрузить роутер? (${RED_BRIGHT}y${CLR_OFF}/${GREEN}n${CLR_OFF}): %b" "${CYAN}" "${CLR_OFF}"
-				read reboot
+				read reboot || exit 1
 				[ "$reboot" = "y" ] || [ "$reboot" = "Y" ] && echo -e "РОУТЕР ПЕРЕЗАГРУЖАЕТСЯ" && reboot && exit
 				draw_restore_menu
 				return
@@ -674,16 +752,13 @@ on_the_end() {
     uci commit network
 	echo "✓ Параметры awg10 успешно изменены"
 
-	# Устанавливаем в секции GEOHIDE_DNS, MALW_DNS, RUSSIA WAN-интерфейс
-	WAN_IF=$(ubus call network.interface.wan status 2>/dev/null | jsonfilter -e '@.l3_device')
-	[ -z "$WAN_IF" ] && WAN_IF=$(uci -q get network.wan.device || uci -q get network.wan.ifname)
+	# WAN-интерфейс в секции RUSSIA
+	WAN_IF=$(find_wan)
 	echo "→ WAN interface: $WAN_IF"
-	uci set zeroblock.RUSSIA.interface="${WAN_IF}"
-	uci set zeroblock.GEOHIDE_DNS.interface="${WAN_IF}"
-	uci set zeroblock.MALW_DNS.interface="${WAN_IF}"
-	uci set zeroblock.XBOX_DNS.interface="${WAN_IF}"
+	[ -n "$WAN_IF" ] && uci set zeroblock.RUSSIA.interface="$WAN_IF"
 	uci commit
 	sleep 2
+	/etc/init.d/opera-proxy enable
 	/etc/init.d/opera-proxy restart
 	
 echo -e "
@@ -742,11 +817,26 @@ EOF
 # MAIN
 # ============================================
 
+check_router
 if [ "$1" != "-q" ]; then draw_main_menu; fi
-export_configs
 create_backup_dir
 create_backup
 verify_backup "${BACKUP_FILE}"
+
+# Есть ли что ставить: проверяем, пока ничего не удалено
+opkg_update
+if ! zb_installed && ! pkg_available zeroblock; then
+	# возможно, дело в DNS провайдера
+	dns_redirect "${TEMP_DNS}"
+	sleep 5
+	opkg_update
+	dns_redirect "recovery"
+	if ! pkg_available zeroblock; then
+		echo -e "${RED_BRIGHT}✗ ZeroBlock нет в репозиториях этой прошивки (или нет связи с ними). Установка отменена.${CLR_OFF}"
+		exit 1
+	fi
+fi
+
 # очищаем папку /etc/zeroblock от старых файлов (после бэкапа)
 save_awg10
 if [ "$KEEP_AWG10" = 1 ]; then
@@ -761,9 +851,9 @@ ubus call zeroblock restore_to_default >/dev/null 2>&1
 [ "$KEEP_AWG10" = 1 ] || del_awg10
 dns_redirect "${TEMP_DNS}"
 sleep 5
-opkg_update
+export_configs
 install_prereq
-install_malwdns
+remove_malwdns
 dns_redirect "recovery"
 install_zb_repo
 

@@ -769,8 +769,23 @@ write_status() {
 
 reset_counts() { fails=0; slow=0; base=0; tg_miss=0; tg_slow=0; tg_base=0; tg_api_f=0; }
 
+# The kernel crashed inside AmneziaWG since the watchdog was installed. Old versions of that
+# module do (1.0.20251005 on 2026-12-29), a couple of minutes after every boot.
+awg_crashed() {
+	for f in /sys/fs/pstore/dmesg-*; do
+		[ "$f" -nt /etc/warp-watchdog/installed ] && grep -q '\[amneziawg' "$f" 2>/dev/null && return 0
+	done
+	return 1
+}
+
 run() {
 	log "started (dry_run=$DRY_RUN)"
+	if [ -f /etc/warp-watchdog/installed ] && awg_crashed; then
+		log "the router crashed in the AmneziaWG module: switching myself off, update the firmware"
+		/etc/init.d/warp-watchdog disable
+		/etc/init.d/warp-watchdog stop
+		exit 0
+	fi
 	# let ZeroBlock finish its own start-up work on the tunnel first
 	sleep "${START_DELAY:-120}"
 	fails=0; slow=0; base=0; q_loss=0; q_ms=0; sp=""

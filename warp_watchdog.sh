@@ -1,4 +1,6 @@
 #!/bin/sh
+# a closed terminal must not stop this half way
+trap '' HUP
 
 if [ "$1" != "noclear" ]; then clear; fi
 
@@ -262,6 +264,8 @@ else
 	setup_spares
 fi
 
+mkdir -p "$CONF"
+date > "$CONF/installed"   # kernel crashes older than this do not count against the watchdog
 /etc/init.d/warp-watchdog enable
 /etc/init.d/warp-watchdog restart
 echo "✓ WARP watchdog запущен. Состояние: warp-watchdog status"
